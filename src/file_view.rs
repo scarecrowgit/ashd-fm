@@ -39,9 +39,12 @@ use rename::RenameState;
 const GRID_MIN_TILE: f32 = 160.;
 pub(super) const GRID_GAP: f32 = 10.;
 pub(super) const GRID_PAD: f32 = 14.;
-/// Blank space after the last row/tile, so a full folder still has empty area
-/// to right-click (new folder/file, paste) or drop onto.
-const EMPTY_TAIL: f32 = 2. * theme::ROW_H;
+/// Blank rows after the last entry, so a full folder still has empty area to
+/// right-click (new folder/file, paste) or drop onto. They are list items rather
+/// than padding: padding would also keep the cursor that far from the bottom edge
+/// while scrolling, so the gap would show everywhere instead of only at the end.
+const LIST_TAIL_ROWS: usize = 2;
+const GRID_TAIL_ROWS: usize = 1;
 const THUMB_H: f32 = 74.;
 const TILE_NAME_H: f32 = 16.;
 const TILE_SIZE_H: f32 = 14.;
@@ -458,17 +461,19 @@ fn list_row(app: &FmApp, row: usize, entry: &Entry, f: &Frame, cx: &mut Context<
 fn list_body(app: &FmApp, cx: &mut Context<FmApp>) -> AnyElement {
     uniform_list(
         "file-list",
-        app.tab().visible.len(),
+        app.tab().visible.len() + LIST_TAIL_ROWS,
         cx.processor(|this, range: Range<usize>, _window, cx| {
             let frame = Frame::new(this, cx);
             range
-                .filter_map(|row| this.tab().entry_at(row).map(|entry| list_row(this, row, entry, &frame, cx)))
+                .map(|row| match this.tab().entry_at(row) {
+                    Some(entry) => list_row(this, row, entry, &frame, cx),
+                    None => div().h(px(theme::ROW_H)).into_any_element(),
+                })
                 .collect::<Vec<_>>()
         }),
     )
     .track_scroll(app.tab().scroll.clone())
     .size_full()
-    .pb(px(EMPTY_TAIL))
     .into_any_element()
 }
 
@@ -584,7 +589,7 @@ fn grid_body(app: &mut FmApp, cx: &mut Context<FmApp>) -> AnyElement {
     }
     uniform_list(
         "file-grid",
-        count.div_ceil(columns),
+        count.div_ceil(columns) + GRID_TAIL_ROWS,
         cx.processor(move |this, range: Range<usize>, _window, cx| {
             let frame = Frame::new(this, cx);
             range
@@ -604,7 +609,7 @@ fn grid_body(app: &mut FmApp, cx: &mut Context<FmApp>) -> AnyElement {
     .track_scroll(app.files.grid_scroll.clone())
     .size_full()
     .pt(px(GRID_PAD))
-    .pb(px(GRID_PAD - GRID_GAP + EMPTY_TAIL))
+    .pb(px(GRID_PAD - GRID_GAP))
     .into_any_element()
 }
 
