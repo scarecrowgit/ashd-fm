@@ -10,6 +10,7 @@ mod file_view;
 mod fs_model;
 mod git;
 mod icons;
+mod mount_table;
 mod ops;
 mod dbus_service;
 mod overlays;

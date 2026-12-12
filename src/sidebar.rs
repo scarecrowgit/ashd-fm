@@ -3,7 +3,7 @@
 //!
 //! OWNER: sidebar agent.
 //!
-//! Everything that touches the disk (XDG dirs, trash count, `/proc/self/mounts`, `statvfs`,
+//! Everything that touches the disk (XDG dirs, trash count, `/proc/self/mountinfo`, `statvfs`,
 //! the pinned/tag files, `udisksctl`) runs on the background executor; `render` only reads
 //! the last snapshot stored in `SidebarState`.
 //!
@@ -15,7 +15,7 @@ use std::{
     ffi::CString,
     fs,
     mem::MaybeUninit,
-    os::unix::ffi::{OsStrExt, OsStringExt},
+    os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
     process::{Command, Stdio},
     time::{Duration, Instant},
@@ -32,6 +32,7 @@ use crate::{
     app::FmApp,
     fs_model,
     icons::{Icon, icon},
+    mount_table::{self, MountEntry},
     theme::{self, Theme, theme},
     ui,
 };
@@ -455,24 +456,6 @@ const PSEUDO_FS: [&str; 22] = [
 const HIDDEN_FS: [&str; 2] = ["squashfs", "erofs"];
 const HIDDEN_MOUNT_PREFIXES: [&str; 6] = ["/boot", "/efi", "/nix", "/snap", "/var/lib/docker", "/var/lib/containers"];
 
-/// Decodes the `\040`-style octal escapes of `/proc/self/mounts`.
-fn unescape_octal(s: &str) -> Vec<u8> {
-    let b = s.as_bytes();
-    let mut out = Vec::with_capacity(b.len());
-    let mut i = 0;
-    while i < b.len() {
-        if b[i] == b'\\' && i + 3 < b.len() && b[i + 1..i + 4].iter().all(|c| (b'0'..=b'7').contains(c)) {
-            let v = (b[i + 1] - b'0') as u32 * 64 + (b[i + 2] - b'0') as u32 * 8 + (b[i + 3] - b'0') as u32;
-            out.push(v as u8);
-            i += 4;
-        } else {
-            out.push(b[i]);
-            i += 1;
-        }
-    }
-    out
-}
-
 /// Decodes the `\x20`-style escapes udev uses in `/dev/disk/by-label` names.
 fn unescape_hex(s: &str) -> String {
     let b = s.as_bytes();
@@ -540,21 +523,22 @@ fn is_removable(device: &Path, mount: &Path) -> bool {
 }
 
 fn scan_mounts() -> Vec<Mount> {
-    let Ok(table) = fs::read_to_string("/proc/self/mounts") else { return Vec::new() };
+    // mountinfo, not mounts: only it says which directory of a filesystem a mount shows, so
+    // a disk bound into /tmp and /home is listed at the mount of the whole disk.
+    let Ok(table) = fs::read_to_string("/proc/self/mountinfo") else { return Vec::new() };
     let labels = disk_labels();
     let mut mounts: Vec<Mount> = Vec::new();
+    // Table entry of each mount in `mounts`, same index.
+    let mut entries: Vec<MountEntry> = Vec::new();
     // Canonical device → index of the mount that represents it in the list.
     let mut shown: HashMap<PathBuf, usize> = HashMap::new();
 
-    for line in table.lines() {
-        let mut fields = line.split(' ');
-        let (Some(device), Some(mount), Some(fstype)) = (fields.next(), fields.next(), fields.next()) else {
-            continue;
-        };
+    for entry in mount_table::parse_mountinfo(&table) {
+        let fstype = entry.fstype.as_str();
         if PSEUDO_FS.contains(&fstype) {
             continue;
         }
-        let mount = PathBuf::from(std::ffi::OsString::from_vec(unescape_octal(mount)));
+        let mount = entry.mount.clone();
         if mounts.iter().any(|m| m.mount == mount) {
             continue;
         }
@@ -562,7 +546,7 @@ fn scan_mounts() -> Vec<Mount> {
         if total == 0 {
             continue;
         }
-        let device = String::from_utf8_lossy(&unescape_octal(device)).into_owned();
+        let device = entry.device.clone();
         let real = device.starts_with("/dev/")
             && !HIDDEN_FS.contains(&fstype)
             && !HIDDEN_MOUNT_PREFIXES.iter().any(|p| mount.starts_with(p));
@@ -579,10 +563,11 @@ fn scan_mounts() -> Vec<Mount> {
         let removable = real && is_removable(&canonical, &mount);
         let ix = mounts.len();
         mounts.push(Mount { device, mount, name, total, used, free, shown: real, removable });
+        entries.push(entry);
         if real {
-            // One row per device (btrfs subvolumes, bind mounts): keep the shortest mount point.
+            // One row per device (bind mounts, btrfs subvolumes): see `represents_better`.
             match shown.get(&canonical).copied() {
-                Some(prev) if mounts[prev].mount.as_os_str().len() <= mounts[ix].mount.as_os_str().len() => {
+                Some(prev) if !mount_table::represents_better(&entries[ix], &entries[prev]) => {
                     mounts[ix].shown = false;
                 }
                 Some(prev) => {
