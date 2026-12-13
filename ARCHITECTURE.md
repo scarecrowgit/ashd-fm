@@ -10,7 +10,7 @@ NixOS, no global Rust: everything runs through the shell.
 
     nix-shell --run 'cargo build'          # must stay warning-free in files you own
     nix-shell --run 'cargo clippy'
-    nix-shell --run 'cargo run -- [--theme ash|ink|midnight|moss|dusk] [path]'
+    nix-shell --run 'cargo run -- [--theme ash|ink|midnight|moss|lumen] [path]'
 
 `vendor/xattr` + `[patch.crates-io]` exist only to fix a libc incompatibility in a gpui
 dependency — leave them alone.

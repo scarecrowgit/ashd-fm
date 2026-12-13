@@ -31,7 +31,7 @@ use gpui::{App, Application, Bounds, WindowBounds, WindowOptions, prelude::*, px
 use crate::theme::{Theme, ThemeName};
 
 fn main() {
-    // ashd-fm [--theme ash|ink|midnight|moss|dusk] [--select] [path | file:// URI]
+    // ashd-fm [--theme ash|ink|midnight|moss|lumen] [--select] [path | file:// URI]
     // ashd-fm --pick --out FILE [--multiple | --directory | --save] [path]   (file-chooser mode)
     // ashd-fm --dbus-service                                                 (org.freedesktop.FileManager1)
     let mut theme = ThemeName::Ash;

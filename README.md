@@ -1,7 +1,7 @@
 # ashd-fm
 
 A keyboard-first file manager for Wayland, written in Rust with [GPUI](https://gpui.rs).
-Part of a niri desktop rice; five themes (Ash, Ink, Midnight, Moss, Dusk).
+Part of a niri desktop rice; five themes (Ash, Ink, Midnight, Moss, Lumen).
 
 - list and grid views, tabs, live filter, recursive search, editable path bar with autocomplete
 - preview pane and Quick Look (`space`): syntax-highlighted text, rendered Markdown, images, archives
@@ -22,7 +22,7 @@ Part of a niri desktop rice; five themes (Ash, Ink, Midnight, Moss, Dusk).
 NixOS / Nix: everything goes through `shell.nix`.
 
 ```sh
-nix-shell --run 'cargo run -- [--theme ash|ink|midnight|moss|dusk] [path]'
+nix-shell --run 'cargo run -- [--theme ash|ink|midnight|moss|lumen] [path]'
 ```
 
 ## Install

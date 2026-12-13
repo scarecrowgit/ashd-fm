@@ -30,11 +30,11 @@ pub enum ThemeName {
     Ink,
     Midnight,
     Moss,
-    Dusk,
+    Lumen,
 }
 
 impl ThemeName {
-    pub const ALL: [ThemeName; 5] = [Self::Ash, Self::Ink, Self::Midnight, Self::Moss, Self::Dusk];
+    pub const ALL: [ThemeName; 5] = [Self::Ash, Self::Ink, Self::Midnight, Self::Moss, Self::Lumen];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -42,7 +42,7 @@ impl ThemeName {
             Self::Ink => "ink",
             Self::Midnight => "midnight",
             Self::Moss => "moss",
-            Self::Dusk => "dusk",
+            Self::Lumen => "lumen",
         }
     }
 
@@ -179,16 +179,16 @@ impl Theme {
                 "Geist Mono",
                 [4., 3., 2.],
             ),
-            ThemeName::Dusk => Self::build(
+            ThemeName::Lumen => Self::build(
                 name,
                 [
-                    0x0F0D13, 0x16131B, 0x1C1822, 0x2C2734, 0x2C2734, 0xE7E2EE, 0xA098AB, 0xB7A4FF,
-                    0x120F18, 0x92CDA6, 0xE9C878, 0xF08A9A, 0x8FB7F0, 0xB7A4FF, 0xCBC4D6, 0xE7E2EE,
-                    0x8A8296,
+                    0x0A0A0A, 0x111111, 0x161616, 0x222222, 0x2E2E2E, 0xEDEDED, 0xA1A1A1, 0xFFFFFF,
+                    0x0A0A0A, 0x4FD1B5, 0xF2C14E, 0xFF6B5B, 0x5B9DFF, 0xFFFFFF, 0xA1A1A1, 0xEDEDED,
+                    0x808080,
                 ],
-                "Manrope",
-                "JetBrains Mono",
-                [12., 8., 6.],
+                "Geist",
+                "Geist Mono",
+                [0., 0., 0.],
             ),
         }
     }
