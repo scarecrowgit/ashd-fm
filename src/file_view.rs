@@ -54,7 +54,7 @@ const SELECTION_BAR_H: f32 = 44.;
 const GRID_MIN_TILE: f32 = 116.;
 pub(super) const GRID_GAP: f32 = 6.;
 pub(super) const GRID_PAD: f32 = 18.;
-pub(super) const GRID_TOP: f32 = 0.;
+const GRID_TOP: f32 = 4.;
 /// Blank rows after the last entry, so a full folder still has empty area to
 /// right-click (new folder/file, paste) or drop onto. They are list items rather
 /// than padding: padding would also keep the cursor that far from the bottom edge
@@ -674,9 +674,9 @@ fn grid_body(app: &mut FmApp, cx: &mut Context<FmApp>) -> AnyElement {
         }),
     )
     .track_scroll(app.files.grid_scroll.clone())
-    .size_full()
-    .pt(px(GRID_TOP))
-    .into_any_element()
+    .size_full();
+    // Not a padding of the list itself: that one is counted twice.
+    div().size_full().pt(px(GRID_TOP)).child(grid).into_any_element()
 }
 
 // ── selection bar ─────────────────────────────────────────────────────────────
