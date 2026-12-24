@@ -702,7 +702,8 @@ impl FmApp {
         } else if picker::on_open_file(self, entry.path.clone(), cx) {
             // Chosen for the application that asked.
         } else {
-            ops::open_external(&entry.path, cx);
+            // overlays: the same as the first item of the file's menu
+            overlays::open_file(self, &entry.path, cx);
         }
     }
 
@@ -710,6 +711,8 @@ impl FmApp {
         let paths: Vec<String> = self.tab().targets().iter().map(|p| p.display().to_string()).collect();
         if !paths.is_empty() {
             cx.write_to_clipboard(ClipboardItem::new_string(paths.join("\n")));
+            // overlays: say so
+            overlays::path_copied(self, paths.len(), cx);
         }
     }
 

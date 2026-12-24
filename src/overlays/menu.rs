@@ -16,30 +16,29 @@ use gpui::{
 };
 
 use super::{
-    Layer, MenuActivate, MenuDown, MenuLeft, MenuRight, MenuTarget, MenuUp, Toast, dialogs, modal_layer,
-    refocus, show_toast, toast, toast_error,
+    Layer, MenuActivate, MenuDown, MenuLeft, MenuRight, MenuTarget, MenuUp, Toast, confirm_delete, dialogs,
+    modal_layer, refocus, set_tag, show_toast, toast, toast_error,
 };
 use crate::{
     actions,
     app::FmApp,
-    fs_model,
+    fs_model::{self, FileType},
     icons::{Icon, icon},
     ops,
     theme::{self, ease_standard, theme},
 };
 
-const MENU_W: f32 = 250.;
-const SUB_W: f32 = 210.;
-const ITEM_H: f32 = 30.;
-/// 1px line + 4 margin above and below.
-const SEP_H: f32 = 9.;
-const HEADER_H: f32 = 24.;
+const MENU_W: f32 = 248.;
+const SUB_W: f32 = 200.;
+const ITEM_H: f32 = 32.;
+/// 1px line + 6 margin above and below.
+const SEP_H: f32 = 13.;
 /// Border + padding around the rows.
-const FRAME: f32 = 5.;
+const FRAME: f32 = 7.;
 /// Gap kept between a menu and the window edge.
 const EDGE: f32 = 4.;
-/// How far a submenu overlaps its parent.
-const SUB_OVERLAP: f32 = 6.;
+/// Gap between a submenu and its parent.
+const SUB_GAP: f32 = 4.;
 
 /// Stored tag names (see `sidebar::TAG_NAMES`), in display order.
 const TAGS: [&str; 5] = crate::sidebar::TAG_NAMES;
@@ -65,7 +64,10 @@ enum Cmd {
     Compress,
     Extract,
     Properties,
+    QuickLook,
     Trash,
+    /// Ask, then delete without the trash (for what is in the trash already).
+    DeleteForGood,
     NewFile,
     NewFolder,
     Paste,
@@ -86,24 +88,26 @@ enum Lead {
     Icon(Icon),
     /// 8px tag dot: index into `TAGS`.
     Dot(usize),
-    Blank,
+    None,
 }
 
 #[derive(Clone, Debug)]
 struct Item {
     lead: Lead,
     label: SharedString,
+    /// At the right end: the key, or `on` for a tag the targets have.
     hint: Option<&'static str>,
     cmd: Cmd,
-    destructive: bool,
     disabled: bool,
-    /// Drawn with a check mark (a tag the targets already have).
-    checked: bool,
 }
 
 impl Item {
     fn new(ic: Icon, label: impl Into<SharedString>, cmd: Cmd) -> Self {
-        Item { lead: Lead::Icon(ic), label: label.into(), hint: None, cmd, destructive: false, disabled: false, checked: false }
+        Item { lead: Lead::Icon(ic), label: label.into(), hint: None, cmd, disabled: false }
+    }
+
+    fn plain(label: impl Into<SharedString>, cmd: Cmd) -> Self {
+        Item { lead: Lead::None, ..Item::new(Icon::File, label, cmd) }
     }
 
     fn hint(mut self, hint: &'static str) -> Self {
@@ -113,16 +117,6 @@ impl Item {
 
     fn disabled(mut self, disabled: bool) -> Self {
         self.disabled = disabled;
-        self
-    }
-
-    fn checked(mut self, checked: bool) -> Self {
-        self.checked = checked;
-        self
-    }
-
-    fn destructive(mut self) -> Self {
-        self.destructive = true;
         self
     }
 
@@ -163,11 +157,10 @@ pub(super) struct Menu {
     /// Folder the menu was opened in.
     dir: PathBuf,
     position: Point<Pixels>,
-    header: Option<SharedString>,
     rows: Vec<Row>,
     highlight: Option<usize>,
     sub: Option<Sub>,
-    /// Tags that every target already has (the tag submenu shows them checked).
+    /// Tags that every target already has (the tag submenu says `on`).
     applied_tags: Vec<&'static str>,
     /// "Open with" candidates; `None` while they are being looked up.
     apps: Option<Vec<AppChoice>>,
@@ -180,10 +173,15 @@ pub(super) struct Menu {
 pub(super) struct Caps {
     pub(super) tar: bool,
     terminal: Option<String>,
+    nvim: bool,
+    imv: bool,
 }
 
 pub(super) fn detect_caps(cx: &mut Context<FmApp>) {
-    let task = cx.background_spawn(async { Caps { tar: on_path("tar").is_some(), terminal: find_terminal() } });
+    let task = cx.background_spawn(async {
+        let has = |program: &str| on_path(program).is_some();
+        Caps { tar: has("tar"), terminal: find_terminal(), nvim: has("nvim"), imv: has("imv") }
+    });
     cx.spawn(async move |this, cx| {
         let caps = task.await;
         this.update(cx, |app, _| app.overlays.caps = caps).ok();
@@ -207,37 +205,89 @@ fn find_terminal() -> Option<String> {
         .find(|program| on_path(program).is_some())
 }
 
-fn file_rows(path: &Path, is_dir: bool, pinned: bool, caps: &Caps) -> Vec<Row> {
+/// The program a file opens in by its type: text in nvim, pictures in imv. `None` when that
+/// program is missing or the type has none.
+fn program_for(path: &Path, caps: &Caps) -> Option<AppChoice> {
+    let choice = |name: &str, terminal: bool| {
+        Some(AppChoice { name: name.into(), exec: format!("{name} %f"), terminal, is_default: false })
+    };
+    match FileType::from_name(&ops::name_of(path), false) {
+        FileType::Text | FileType::Code | FileType::Markdown if caps.nvim && caps.terminal.is_some() => {
+            choice("nvim", true)
+        }
+        FileType::Image if caps.imv => choice("imv", false),
+        _ => None,
+    }
+}
+
+/// First item of a file's menu, named after what happens.
+fn open_item(path: &Path, is_dir: bool, picking: bool, caps: &Caps) -> Item {
+    if is_dir {
+        return Item::new(Icon::Folder, "Open", Cmd::Open).hint("Enter");
+    }
+    if picking {
+        return Item::new(Icon::Check, "Choose", Cmd::Open).hint("Enter");
+    }
+    if ops::extract::is_archive(path) {
+        return Item::new(Icon::Download, "Extract here", Cmd::Extract).hint("E");
+    }
+    match program_for(path, caps) {
+        Some(program) => {
+            let ic = if program.terminal { Icon::Terminal } else { Icon::Image };
+            Item::new(ic, format!("Open in {}", program.name), Cmd::Open).hint("Enter")
+        }
+        None => Item::new(FileType::from_name(&ops::name_of(path), false).icon(), "Open", Cmd::Open).hint("Enter"),
+    }
+}
+
+fn file_rows(path: &Path, is_dir: bool, pinned: bool, picking: bool, cwd: Option<&Path>, caps: &Caps) -> Vec<Row> {
     let mut rows = vec![
-        Row::Item(Item::new(Icon::Folder, "Open", Cmd::Open).hint("↵")),
-        Row::Item(Item::new(Icon::Code, "Open with", Cmd::Sub(SubKind::OpenWith)).disabled(is_dir)),
-        Row::Item(Item::new(Icon::Pencil, "Rename", Cmd::Rename).hint("r")),
-        Row::Item(Item::new(Icon::Clipboard, "Copy path", Cmd::CopyPath).hint("ctrl+c")),
+        Row::Item(open_item(path, is_dir, picking, caps)),
+        Row::Item(Item::new(Icon::Window, "Open with", Cmd::Sub(SubKind::OpenWith)).disabled(is_dir)),
+        Row::Item(Item::new(Icon::Fullscreen, "Quick Look", Cmd::QuickLook).hint("Space")),
+        Row::Sep,
+        Row::Item(Item::new(Icon::TextLines, "Rename", Cmd::Rename).hint("R")),
+        Row::Item(Item::new(Icon::Copy, "Copy", Cmd::Copy).hint("Y")),
+        Row::Item(Item::new(Icon::Cut, "Cut", Cmd::Cut).hint("X")),
+        Row::Item(Item::new(Icon::Link, "Copy path", Cmd::CopyPath).hint("Ctrl+C")),
         Row::Item(Item::new(Icon::Tag, "Add tag", Cmd::Sub(SubKind::Tags))),
+        Row::Sep,
     ];
     if is_dir {
         rows.push(Row::Item(pin_item(pinned, true)));
     }
-    if !is_dir && ops::extract::is_archive(path) {
-        rows.push(Row::Item(Item::new(Icon::Download, "Extract here", Cmd::Extract).hint("e")));
-    }
+    rows.push(Row::Item(Item::new(Icon::Archive, "Compress", Cmd::Compress).disabled(!caps.tar)));
+    let terminal = if is_dir {
+        // T opens one in the current folder, not in the one under the cursor.
+        Item::new(Icon::Terminal, "Open terminal in folder", Cmd::Terminal)
+    } else {
+        let item = Item::new(Icon::Terminal, "Open terminal here", Cmd::Terminal);
+        // The rows of a search lie in other folders than the one T opens.
+        if cwd.is_none() || cwd == path.parent() { item.hint("T") } else { item }
+    };
     rows.extend([
-        Row::Item(Item::new(Icon::Archive, "Compress…", Cmd::Compress).disabled(!caps.tar)),
-        Row::Item(
-            Item::new(Icon::Terminal, if is_dir { "Open terminal in folder" } else { "Open terminal here" }, Cmd::Terminal)
-                .disabled(caps.terminal.is_none()),
-        ),
-        Row::Item(Item::new(Icon::Sliders, "Properties", Cmd::Properties)),
+        Row::Item(terminal.disabled(caps.terminal.is_none())),
+        Row::Item(Item::new(Icon::File, "Properties", Cmd::Properties)),
         Row::Sep,
-        Row::Item(Item::new(Icon::Trash, "Move to trash", Cmd::Trash).hint("d").destructive()),
+        Row::Item(remove_item(std::slice::from_ref(&path.to_path_buf()))),
     ]);
     rows
+}
+
+/// "Move to trash", or "Delete for good" for what is in the trash already.
+fn remove_item(paths: &[PathBuf]) -> Item {
+    let trash = fs_model::trash_dir();
+    if paths.iter().any(|p| p.starts_with(&trash)) {
+        Item::new(Icon::Trash, "Delete for good", Cmd::DeleteForGood).hint("Shift+D")
+    } else {
+        Item::new(Icon::Trash, "Move to trash", Cmd::Trash).hint("D")
+    }
 }
 
 /// "Pin to sidebar" / "Unpin from sidebar".
 fn pin_item(pinned: bool, hint: bool) -> Item {
     let item = Item::new(Icon::Pin, if pinned { "Unpin from sidebar" } else { "Pin to sidebar" }, Cmd::TogglePin);
-    if hint { item.hint("ctrl+d") } else { item }
+    if hint { item.hint("Ctrl+D") } else { item }
 }
 
 /// Menu of a pinned sidebar item.
@@ -254,22 +304,23 @@ fn pinned_rows(app: &FmApp) -> Vec<Row> {
 }
 
 fn empty_rows(app: &FmApp) -> Vec<Row> {
-    let hidden = Item::new(Icon::Check, "Show hidden", Cmd::ToggleHidden).hint(".");
+    let hidden = if app.show_hidden { "Leave out hidden files" } else { "Show hidden files" };
     let mut rows = vec![
         Row::Item(Item::new(Icon::File, "New file", Cmd::NewFile)),
         Row::Item(Item::new(Icon::Folder, "New folder", Cmd::NewFolder)),
-        Row::Item(Item::new(Icon::Clipboard, "Paste", Cmd::Paste).hint("p").disabled(!app.ops.has_clipboard())),
+        Row::Item(Item::new(Icon::Clipboard, "Paste", Cmd::Paste).hint("P").disabled(!app.ops.has_clipboard())),
+        Row::Sep,
         Row::Item(
             Item::new(Icon::Terminal, "Open terminal here", Cmd::Terminal)
-                .hint("t")
+                .hint("T")
                 .disabled(app.overlays.caps.terminal.is_none()),
         ),
-        Row::Item(if app.show_hidden { hidden } else { hidden.lead(Lead::Blank) }),
+        Row::Item(Item::new(Icon::Eye, hidden, Cmd::ToggleHidden).hint(".")),
     ];
     // Not in a tag view: that location is not a folder.
     if let Some(dir) = app.real_cwd() {
-        rows.push(Row::Sep);
-        rows.push(Row::Item(pin_item(crate::sidebar::is_pinned(app, dir), true)));
+        // Ctrl+D pins the folder under the cursor when there is one, so no key here.
+        rows.push(Row::Item(pin_item(crate::sidebar::is_pinned(app, dir), false)));
     }
     rows
 }
@@ -277,19 +328,20 @@ fn empty_rows(app: &FmApp) -> Vec<Row> {
 fn selection_rows(paths: &[PathBuf], caps: &Caps) -> Vec<Row> {
     let archives = paths.iter().filter(|p| ops::extract::is_archive(p)).count();
     let mut rows = vec![
-        Row::Item(Item::new(Icon::Copy, "Copy", Cmd::Copy).hint("y")),
-        Row::Item(Item::new(Icon::Move, "Cut", Cmd::Cut).hint("x")),
-        Row::Item(Item::new(Icon::Clipboard, "Copy paths", Cmd::CopyPath)),
+        Row::Item(Item::new(Icon::Copy, "Copy", Cmd::Copy).hint("Y")),
+        Row::Item(Item::new(Icon::Cut, "Cut", Cmd::Cut).hint("X")),
+        Row::Item(Item::new(Icon::Link, "Copy paths", Cmd::CopyPath).hint("Ctrl+C")),
         Row::Item(Item::new(Icon::Tag, "Add tag", Cmd::Sub(SubKind::Tags))),
+        Row::Sep,
     ];
     if archives > 0 {
         let label = if archives == 1 { "Extract archive here".to_string() } else { format!("Extract {archives} archives here") };
-        rows.push(Row::Item(Item::new(Icon::Download, label, Cmd::Extract).hint("e")));
+        rows.push(Row::Item(Item::new(Icon::Download, label, Cmd::Extract).hint("E")));
     }
     rows.extend([
-        Row::Item(Item::new(Icon::Archive, "Compress…", Cmd::Compress).disabled(!caps.tar)),
+        Row::Item(Item::new(Icon::Archive, "Compress", Cmd::Compress).disabled(!caps.tar)),
         Row::Sep,
-        Row::Item(Item::new(Icon::Trash, "Move to trash", Cmd::Trash).hint("d").destructive()),
+        Row::Item(remove_item(paths)),
     ]);
     rows
 }
@@ -300,33 +352,36 @@ fn sub_rows(menu: &Menu, kind: SubKind) -> Vec<Row> {
             .iter()
             .enumerate()
             .map(|(ix, name)| {
-                let on = menu.applied_tags.contains(name);
-                Row::Item(Item::new(Icon::Tag, fs_model::tag_label(name), Cmd::ToggleTag(name)).lead(Lead::Dot(ix)).checked(on))
+                let item = Item::plain(fs_model::tag_label(name), Cmd::ToggleTag(name)).lead(Lead::Dot(ix));
+                Row::Item(if menu.applied_tags.contains(name) { item.hint("on") } else { item })
             })
             .collect(),
         SubKind::OpenWith => {
-            let mut rows = match &menu.apps {
-                None => vec![Row::Item(Item::new(Icon::Search, "Looking for applications…", Cmd::Nothing).disabled(true))],
-                Some(apps) => apps
-                    .iter()
-                    .enumerate()
-                    .map(|(ix, app)| {
-                        let ic = if app.terminal { Icon::Terminal } else { Icon::Grid };
-                        let item = Item::new(ic, app.name.clone(), Cmd::OpenWith(ix));
-                        Row::Item(if app.is_default { item.hint("default") } else { item })
-                    })
-                    .collect(),
+            let Some(apps) = &menu.apps else {
+                return vec![Row::Item(Item::plain("Looking for programs", Cmd::Nothing).disabled(true))];
             };
-            rows.push(Row::Sep);
-            rows.push(Row::Item(Item::new(Icon::Play, "Default application", Cmd::OpenDefault)));
+            let mut rows: Vec<Row> = apps
+                .iter()
+                .enumerate()
+                .map(|(ix, app)| {
+                    let item = Item::plain(app.name.clone(), Cmd::OpenWith(ix));
+                    Row::Item(if app.is_default { item.hint("default") } else { item })
+                })
+                .collect();
+            if !apps.iter().any(|app| app.is_default) {
+                rows.push(Row::Item(Item::plain("System default", Cmd::OpenDefault)));
+            }
             rows
         }
     }
 }
 
-fn panel_height(header: bool, rows: &[Row]) -> f32 {
-    let body: f32 = rows.iter().map(|r| if matches!(r, Row::Sep) { SEP_H } else { ITEM_H }).sum();
-    FRAME * 2. + if header { HEADER_H } else { 0. } + body
+fn row_height(row: &Row) -> f32 {
+    if matches!(row, Row::Sep) { SEP_H } else { ITEM_H }
+}
+
+fn panel_height(rows: &[Row]) -> f32 {
+    FRAME * 2. + rows.iter().map(row_height).sum::<f32>()
 }
 
 /// Next enabled item from `from` in direction `delta`, wrapping around.
@@ -361,23 +416,20 @@ pub(super) fn open(
     let seq = app.overlays.next_seq();
     let dir = app.cwd().to_path_buf();
     let caps = app.overlays.caps.clone();
-    let (paths, is_dir, header, rows) = match target {
+    let (paths, is_dir, rows) = match target {
         MenuTarget::Entry(path) => {
-            let is_dir = app.tab().entries.iter().find(|e| e.path == path).is_some_and(|e| e.is_dir);
-            let header = ops::name_of(&path);
-            let rows = file_rows(&path, is_dir, crate::sidebar::is_pinned(app, &path), &caps);
-            (vec![path], is_dir, header, rows)
+            let known = app.tab().entries.iter().find(|e| e.path == path).map(|e| e.is_dir);
+            let is_dir = known.unwrap_or_else(|| path.is_dir());
+            let pinned = crate::sidebar::is_pinned(app, &path);
+            let rows = file_rows(&path, is_dir, pinned, app.picker.is_some(), app.real_cwd(), &caps);
+            (vec![path], is_dir, rows)
         }
-        MenuTarget::Pinned(path) => {
-            let header = crate::fs_model::short_name(&path);
-            (vec![path], true, header, pinned_rows(app))
-        }
-        MenuTarget::Empty => (Vec::new(), false, crate::fs_model::short_name(&dir), empty_rows(app)),
+        MenuTarget::Pinned(path) => (vec![path], true, pinned_rows(app)),
+        MenuTarget::Empty => (Vec::new(), false, empty_rows(app)),
         MenuTarget::Selection => {
             let paths = app.tab().targets();
-            let header = ops::plural(paths.len() as u64, "item");
             let rows = selection_rows(&paths, &caps);
-            (paths, false, header, rows)
+            (paths, false, rows)
         }
     };
     // Look the "Open with" candidates up while the menu is already on screen.
@@ -398,7 +450,6 @@ pub(super) fn open(
         is_dir,
         dir,
         position,
-        header: Some(header.to_uppercase().into()),
         rows,
         highlight: None,
         sub: None,
@@ -412,6 +463,7 @@ pub(super) fn open(
             let apps = task.await;
             this.update(cx, |app, cx| {
                 if let Some(menu) = app.overlays.menu.as_mut().filter(|m| m.seq == seq) {
+                    name_default(menu, &apps);
                     menu.apps = Some(apps);
                     cx.notify();
                 }
@@ -422,6 +474,20 @@ pub(super) fn open(
     }
     refocus(app, window);
     cx.notify();
+}
+
+/// "Open in nvim" is what Enter does only while the user has no other default application for
+/// such files: when there is one, the item is called after it.
+fn name_default(menu: &mut Menu, apps: &[AppChoice]) {
+    let Some(default) = apps.iter().find(|a| a.is_default) else { return };
+    let Some(Row::Item(item)) = menu.rows.first_mut() else { return };
+    if matches!(item.cmd, Cmd::Open)
+        && let Some(ours) = item.label.strip_prefix("Open in ")
+        && !runs(&default.exec, ours)
+    {
+        item.label = format!("Open in {}", default.name).into();
+        item.lead = Lead::Icon(Icon::Window);
+    }
 }
 
 // ── interaction ──────────────────────────────────────────────────────────────
@@ -572,8 +638,8 @@ fn run(app: &mut FmApp, cmd: Cmd, menu: Menu, window: &mut Window, cx: &mut Cont
             if let Some(path) = first {
                 if menu.is_dir {
                     app.navigate(path, cx);
-                } else {
-                    ops::open_external(&path, cx);
+                } else if !crate::picker::on_open_file(app, path.clone(), cx) {
+                    open_file(app, &path, cx);
                 }
             }
         }
@@ -587,31 +653,22 @@ fn run(app: &mut FmApp, cmd: Cmd, menu: Menu, window: &mut Window, cx: &mut Cont
                 launch(app, choice, &path, cx);
             }
         }
+        Cmd::QuickLook => {
+            if aim(app, first, cx) {
+                window.dispatch_action(Box::new(actions::ToggleQuickLook), cx);
+            }
+        }
         Cmd::Rename => {
-            // Rename works on the cursor row: put the cursor on the menu's target first.
-            if let Some(row) = first.and_then(|p| app.tab().row_of(&p)) {
-                if app.tab().cursor != row {
-                    app.set_cursor(row, cx);
-                }
+            if aim(app, first, cx) {
                 window.dispatch_action(Box::new(actions::Rename), cx);
             }
         }
         Cmd::CopyPath => {
             let text = menu.paths.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join("\n");
             cx.write_to_clipboard(ClipboardItem::new_string(text));
-            toast(app, if menu.paths.len() == 1 { "Path copied" } else { "Paths copied" }, cx);
+            super::path_copied(app, menu.paths.len(), cx);
         }
-        Cmd::ToggleTag(name) => {
-            if menu.applied_tags.contains(&name) {
-                for path in menu.paths {
-                    super::remove_tag(app, path, name, cx);
-                }
-            } else {
-                for path in menu.paths {
-                    super::add_tag(app, path, name, cx);
-                }
-            }
-        }
+        Cmd::ToggleTag(name) => set_tag(app, &menu.paths, name, !menu.applied_tags.contains(&name), cx),
         Cmd::Compress => compress(app, menu.paths, cx),
         Cmd::Extract => ops::extract::extract(app, menu.paths, cx),
         Cmd::Properties => {
@@ -620,6 +677,7 @@ fn run(app: &mut FmApp, cmd: Cmd, menu: Menu, window: &mut Window, cx: &mut Cont
             }
         }
         Cmd::Trash => ops::trash_paths(app, menu.paths, cx),
+        Cmd::DeleteForGood => confirm_delete(app, menu.paths, window, cx),
         Cmd::Terminal => {
             // A folder's own menu opens the terminal inside it; anything else, where it lies.
             let dir = match first {
@@ -645,10 +703,53 @@ fn run(app: &mut FmApp, cmd: Cmd, menu: Menu, window: &mut Window, cx: &mut Cont
         Cmd::NewFolder => window.dispatch_action(Box::new(actions::NewFolder), cx),
         Cmd::Paste => window.dispatch_action(Box::new(actions::Paste), cx),
         Cmd::ToggleHidden => window.dispatch_action(Box::new(actions::ToggleHidden), cx),
-        Cmd::Copy => window.dispatch_action(Box::new(actions::Copy), cx),
-        Cmd::Cut => window.dispatch_action(Box::new(actions::Cut), cx),
+        Cmd::Copy | Cmd::Cut => {
+            // These act on the selection, or on the cursor row when there is none.
+            if menu.paths.len() == 1 && !aim(app, first, cx) {
+                return;
+            }
+            let action: Box<dyn gpui::Action> =
+                if matches!(cmd, Cmd::Copy) { Box::new(actions::Copy) } else { Box::new(actions::Cut) };
+            window.dispatch_action(action, cx);
+        }
         Cmd::Sub(_) | Cmd::Nothing => {}
     }
+}
+
+/// Make `path` what the next action works on: the cursor goes to it, a selection around it is
+/// dropped. False when it is not in the list any more.
+fn aim(app: &mut FmApp, path: Option<PathBuf>, cx: &mut Context<FmApp>) -> bool {
+    let Some(row) = path.and_then(|p| app.tab().row_of(&p)) else { return false };
+    if !app.tab().selected.is_empty() {
+        app.clear_selection(cx);
+    }
+    if app.tab().cursor != row {
+        app.set_cursor(row, cx);
+    }
+    true
+}
+
+/// See [`super::open_file`].
+pub(super) fn open_file(app: &mut FmApp, path: &Path, cx: &mut Context<FmApp>) {
+    let Some(program) = program_for(path, &app.overlays.caps) else {
+        return ops::open_external(path, cx);
+    };
+    let path = path.to_path_buf();
+    let task = cx.background_spawn({
+        let path = path.clone();
+        async move { file_mime(&path).and_then(|mime| default_app(&mime)) }
+    });
+    cx.spawn(async move |this, cx| {
+        let default = task.await;
+        this.update(cx, |app, cx| launch(app, &default.unwrap_or(program), &path, cx))
+        .ok();
+    })
+    .detach();
+}
+
+/// An `Exec=` line starts `program`, itself or inside a terminal (`kitty -e nvim %F`).
+fn runs(exec: &str, program: &str) -> bool {
+    split_exec(exec).iter().any(|word| word.rsplit('/').next() == Some(program))
 }
 
 fn is_wezterm(terminal: &str) -> bool {
@@ -657,7 +758,7 @@ fn is_wezterm(terminal: &str) -> bool {
 
 pub(super) fn open_terminal(app: &mut FmApp, dir: &Path, cx: &mut Context<FmApp>) {
     let Some(terminal) = app.overlays.caps.terminal.clone() else {
-        return toast_error(app, "No terminal found · set $TERMINAL", cx);
+        return toast_error(app, "No terminal found: set $TERMINAL", cx);
     };
     let mut command = Command::new(&terminal);
     if is_wezterm(&terminal) {
@@ -673,7 +774,7 @@ fn launch(app: &mut FmApp, choice: &AppChoice, path: &Path, cx: &mut Context<FmA
     let mut argv = expand_exec(&choice.exec, path);
     if choice.terminal {
         let Some(terminal) = app.overlays.caps.terminal.clone() else {
-            return toast_error(app, "No terminal found · set $TERMINAL", cx);
+            return toast_error(app, "No terminal found: set $TERMINAL", cx);
         };
         let prefix: &[&str] = if is_wezterm(&terminal) { &["start", "--"] } else { &["-e"] };
         let mut full = vec![terminal];
@@ -692,10 +793,25 @@ fn launch(app: &mut FmApp, choice: &AppChoice, path: &Path, cx: &mut Context<FmA
     }
 }
 
-/// `tar --zstd -cf <name>.tar.zst` next to the items, in the background.
+/// The deepest folder that holds all of `paths`.
+fn common_folder(paths: &[PathBuf]) -> Option<PathBuf> {
+    let mut common = paths.first()?.parent()?.to_path_buf();
+    for path in paths {
+        while !path.starts_with(&common) || *path == common {
+            common = common.parent()?.to_path_buf();
+        }
+    }
+    Some(common)
+}
+
+/// `tar --zstd -cf <name>.tar.zst` next to the items, in the background. Items from several
+/// folders (a search, a tag) keep their folders inside the archive, which lands in the current
+/// folder.
 pub(super) fn compress(app: &mut FmApp, paths: Vec<PathBuf>, cx: &mut Context<FmApp>) {
-    let Some(parent) = paths.first().and_then(|p| p.parent()).map(Path::to_path_buf) else { return };
-    toast(app, format!("Compressing {}…", ops::describe(&paths)), cx);
+    let Some(root) = common_folder(&paths) else { return };
+    let together = paths.iter().all(|p| p.parent() == Some(&root));
+    let parent = app.real_cwd().filter(|_| !together).map_or_else(|| root.clone(), Path::to_path_buf);
+    toast(app, format!("Compressing {}", ops::describe(&paths)), cx);
     let task = cx.background_spawn({
         let parent = parent.clone();
         async move {
@@ -711,9 +827,9 @@ pub(super) fn compress(app: &mut FmApp, paths: Vec<PathBuf>, cx: &mut Context<Fm
                 .arg("-cf")
                 .arg(&out)
                 .arg("-C")
-                .arg(&parent)
+                .arg(&root)
                 .arg("--")
-                .args(paths.iter().filter_map(|p| p.file_name()))
+                .args(paths.iter().filter_map(|p| p.strip_prefix(&root).ok()))
                 .stdin(Stdio::null())
                 .output();
             match output {
@@ -736,7 +852,7 @@ pub(super) fn compress(app: &mut FmApp, paths: Vec<PathBuf>, cx: &mut Context<Fm
                     let open = Some((parent.clone(), Some(out)));
                     show_toast(app, Toast { text: text.into(), error: false, open, undo: None }, cx);
                 }
-                Err(message) => toast_error(app, format!("Compress failed · {message}"), cx),
+                Err(message) => toast_error(app, format!("Could not compress: {message}"), cx),
             }
             if app.cwd() == parent {
                 app.reload(cx);
@@ -763,8 +879,8 @@ fn data_dirs() -> Vec<PathBuf> {
     std::iter::once(home).chain(system.split(':').filter(|s| !s.is_empty()).map(PathBuf::from)).collect()
 }
 
-/// Parse a desktop entry; `Some` when it is launchable and handles `mime`.
-fn parse_desktop(text: &str, mime: &str) -> Option<AppChoice> {
+/// Parse a desktop entry: the application, and whether it is on offer for `mime`.
+fn parse_desktop(text: &str, mime: &str) -> Option<(AppChoice, bool)> {
     let (mut name, mut exec, mut terminal, mut handles, mut hidden) = (None, None, false, false, false);
     let mut in_entry = false;
     for line in text.lines() {
@@ -789,7 +905,22 @@ fn parse_desktop(text: &str, mime: &str) -> Option<AppChoice> {
             _ => {}
         }
     }
-    (handles && !hidden).then_some(AppChoice { name: name?, exec: exec?, terminal, is_default: false })
+    Some((AppChoice { name: name?, exec: exec?, terminal, is_default: false }, handles && !hidden))
+}
+
+fn file_mime(path: &Path) -> Option<String> {
+    command_line("xdg-mime", &["query".as_ref(), "filetype".as_ref(), path.as_os_str()])
+}
+
+/// Desktop entry file of the default application.
+fn default_id(mime: &str) -> Option<String> {
+    command_line("xdg-mime", &["query".as_ref(), "default".as_ref(), mime.as_ref()])
+}
+
+fn default_app(mime: &str) -> Option<AppChoice> {
+    let id = default_id(mime)?;
+    let text = data_dirs().iter().find_map(|dir| fs::read_to_string(dir.join("applications").join(&id)).ok())?;
+    parse_desktop(&text, mime).map(|(app, _)| app)
 }
 
 /// Split an `Exec=` value into arguments (double quotes and backslash escapes).
@@ -857,9 +988,8 @@ fn expand_exec(exec: &str, path: &Path) -> Vec<String> {
 /// Applications for a file: desktop entries that declare its MIME type, or else whichever of
 /// a short list of usual suspects is installed.
 fn resolve_apps(path: &Path) -> Vec<AppChoice> {
-    let mime = command_line("xdg-mime", &["query".as_ref(), "filetype".as_ref(), path.as_os_str()]);
-    let default_id =
-        mime.as_ref().and_then(|m| command_line("xdg-mime", &["query".as_ref(), "default".as_ref(), m.as_ref()]));
+    let mime = file_mime(path);
+    let default_id = mime.as_deref().and_then(default_id);
 
     let mut found: Vec<AppChoice> = Vec::new();
     if let Some(mime) = &mime {
@@ -872,11 +1002,13 @@ fn resolve_apps(path: &Path) -> Vec<AppChoice> {
                     continue;
                 }
                 let Ok(text) = fs::read_to_string(entry.path()) else { continue };
-                if let Some(mut choice) = parse_desktop(&text, mime) {
-                    choice.is_default = default_id.as_deref() == file_name.to_str();
-                    if !found.iter().any(|c| c.name == choice.name) {
-                        found.push(choice);
-                    }
+                let Some((mut choice, offered)) = parse_desktop(&text, mime) else { continue };
+                choice.is_default = default_id.as_deref() == file_name.to_str();
+                if choice.is_default {
+                    found.retain(|c| c.name != choice.name);
+                }
+                if (offered || choice.is_default) && !found.iter().any(|c| c.name == choice.name) {
+                    found.push(choice);
                 }
             }
         }
@@ -904,82 +1036,62 @@ fn resolve_apps(path: &Path) -> Vec<AppChoice> {
 fn panel(
     level: usize,
     width: f32,
-    header: Option<SharedString>,
+    max_height: f32,
     rows: &[Row],
     highlight: Option<usize>,
     cx: &mut Context<FmApp>,
 ) -> Div {
     let t = theme(cx).clone();
-    let tag_colors = t.spectrum;
-    let mut body = div().p(px(4.)).flex().flex_col();
-    if let Some(header) = header {
-        body = body.child(
-            div().h(px(HEADER_H)).px(px(10.)).pt(px(4.)).flex().items_center().child(
-                div()
-                    .min_w_0()
-                    .truncate()
-                    .font_family(t.font_mono.clone())
-                    .text_size(px(9.5))
-                    .text_color(t.fg_muted)
-                    .child(header),
-            ),
-        );
-    }
+    // Only a very low window makes it scroll.
+    let mut body = div()
+        .id(("menu-body", level))
+        .p(px(FRAME - 1.))
+        .flex()
+        .flex_col()
+        .max_h(px(max_height - 2.))
+        .overflow_y_scroll();
     for (ix, row) in rows.iter().enumerate() {
         let item = match row {
             Row::Sep => {
-                body = body.child(div().h(px(1.)).my(px(4.)).flex_none().bg(t.line));
+                body = body.child(div().h(px(1.)).my(px(6.)).mx(px(10.)).flex_none().bg(t.line));
                 continue;
             }
             Row::Item(item) => item,
         };
+        let lit = highlight == Some(ix);
         let lead = match item.lead {
             Lead::Icon(ic) => {
-                icon(ic, 14.).text_color(if item.destructive { t.err } else { t.fg_muted }).into_any_element()
+                Some(icon(ic, 16.).text_color(if lit { t.fg_strong } else { t.fg_muted }).into_any_element())
             }
-            Lead::Dot(tag) => div()
-                .size(px(14.))
-                .flex()
-                .flex_none()
-                .items_center()
-                .justify_center()
-                .child(div().size(px(8.)).rounded_full().bg(tag_colors[tag % tag_colors.len()]))
-                .into_any_element(),
-            Lead::Blank => div().size(px(14.)).flex_none().into_any_element(),
+            Lead::Dot(tag) => Some(
+                div().size(px(8.)).flex_none().rounded_full().bg(t.spectrum[tag % t.spectrum.len()]).into_any_element(),
+            ),
+            Lead::None => None,
         };
-        let mut el = div()
+        let hint = if matches!(item.cmd, Cmd::Sub(_)) { Some("›") } else { item.hint };
+        let el = div()
             .id(("menu-item", level * 1000 + ix))
             .h(px(ITEM_H))
             .flex_none()
             .px(px(10.))
             .flex()
             .items_center()
-            .gap(px(10.))
+            .gap(px(12.))
             .rounded(t.radius_row)
-            .text_size(px(12.5))
-            .text_color(if item.destructive { t.err } else { t.fg })
-            .when(highlight == Some(ix), |d| d.bg(t.surface_2))
-            .child(lead)
-            .child(div().flex_1().min_w_0().truncate().child(item.label.clone()));
-        if let Some(hint) = item.hint {
-            el = el.child(
-                div().flex_none().font_family(t.font_mono.clone()).text_size(px(10.5)).text_color(t.fg_muted).child(hint),
-            );
-        }
-        if item.checked {
-            el = el.child(icon(Icon::Check, 12.).text_color(t.accent));
-        }
-        if matches!(item.cmd, Cmd::Sub(_)) {
-            el = el.child(icon(Icon::ChevronRight, 12.).text_color(t.fg_muted));
-        }
-        el = if item.disabled {
+            .text_size(px(theme::TEXT_SMALL))
+            .line_height(px(19.))
+            .text_color(if lit { t.fg_strong } else { t.fg })
+            .when(lit, |d| d.bg(t.line))
+            .children(lead)
+            .child(div().flex_1().min_w_0().truncate().child(item.label.clone()))
+            .children(hint.map(|hint| div().flex_none().text_color(t.fg_subtle).child(hint)));
+        body = body.child(if item.disabled {
             el.opacity(0.4)
         } else {
             el.cursor_pointer()
                 .on_mouse_move(cx.listener(move |app, _: &MouseMoveEvent, _, cx| hover(app, level, ix, cx)))
                 .on_click(cx.listener(move |app, _, window, cx| activate(app, level, ix, window, cx)))
-        };
-        body = body.child(el);
+        });
     }
     div()
         .absolute()
@@ -1001,31 +1113,28 @@ pub(super) fn render(app: &FmApp, window: &mut Window, cx: &mut Context<FmApp>) 
     let (vw, vh) = (f32::from(viewport.width), f32::from(viewport.height));
     let place = |want: f32, size: f32, limit: f32| want.min(limit - size - EDGE).max(EDGE);
 
-    let height = panel_height(menu.header.is_some(), &menu.rows);
+    let room = vh - 2. * EDGE;
+    let height = panel_height(&menu.rows).min(room);
     let x = place(f32::from(menu.position.x), MENU_W, vw);
     let y = place(f32::from(menu.position.y), height, vh);
-    let fast = Duration::from_millis(theme::DUR_FAST);
+    let motion = || Animation::new(Duration::from_millis(theme::DUR_FAST)).with_easing(ease_standard);
 
-    let main = panel(0, MENU_W, menu.header.clone(), &menu.rows, menu.highlight, cx)
+    let main = panel(0, MENU_W, room, &menu.rows, menu.highlight, cx)
         .left(px(x))
-        .top(px(y))
-        .with_animation(("menu", menu.seq), Animation::new(fast).with_easing(ease_standard), |el, delta| {
-            el.opacity(delta)
-        });
+        .with_animation(("menu", menu.seq), motion(), move |el, delta| el.opacity(delta).top(px(y + 8. * (1. - delta))));
 
     let sub = menu.sub.as_ref().map(|sub| {
         let rows = sub_rows(menu, sub.kind);
-        let above: f32 =
-            menu.rows[..sub.parent.min(menu.rows.len())].iter().map(|r| if matches!(r, Row::Sep) { SEP_H } else { ITEM_H }).sum();
-        let row_top = y + FRAME + if menu.header.is_some() { HEADER_H } else { 0. } + above;
-        let sub_y = place(row_top - FRAME, panel_height(false, &rows), vh);
+        let above: f32 = menu.rows[..sub.parent.min(menu.rows.len())].iter().map(row_height).sum();
+        // The first row of the submenu is level with the row that opened it.
+        let sub_y = place(y + above, panel_height(&rows).min(room), vh);
         // To the right of the parent, or to its left when there is no room.
-        let fits_right = x + MENU_W - SUB_OVERLAP + SUB_W + EDGE <= vw;
-        let (sub_x, from) = if fits_right { (x + MENU_W - SUB_OVERLAP, -4.) } else { (x - SUB_W + SUB_OVERLAP, 4.) };
-        panel(1, SUB_W, None, &rows, sub.highlight, cx).top(px(sub_y)).with_animation(
+        let fits_right = x + MENU_W + SUB_GAP + SUB_W + EDGE <= vw;
+        let sub_x = if fits_right { x + MENU_W + SUB_GAP } else { (x - SUB_W - SUB_GAP).max(EDGE) };
+        panel(1, SUB_W, room, &rows, sub.highlight, cx).left(px(sub_x)).with_animation(
             ElementId::Name(format!("submenu-{}-{}", menu.seq, sub.parent).into()),
-            Animation::new(fast).with_easing(ease_standard),
-            move |el, delta| el.opacity(delta).left(px(sub_x + from * (1. - delta))),
+            motion(),
+            move |el, delta| el.opacity(delta).top(px(sub_y + 8. * (1. - delta))),
         )
     });
 
@@ -1060,10 +1169,11 @@ mod tests {
     #[test]
     fn desktop_entries() {
         let text = "[Desktop Entry]\nName=Neovim\nExec=nvim %F\nTerminal=true\nMimeType=text/plain;text/x-c;\n\n[Desktop Action new]\nName=Other\nExec=other\n";
-        let app = parse_desktop(text, "text/x-rust").unwrap();
+        let (app, offered) = parse_desktop(text, "text/x-rust").unwrap();
+        assert!(offered);
         assert_eq!((app.name.as_str(), app.exec.as_str(), app.terminal), ("Neovim", "nvim %F", true));
-        assert!(parse_desktop(text, "image/png").is_none());
-        assert!(parse_desktop(&text.replace("Terminal=true", "NoDisplay=true"), "text/plain").is_none());
+        assert!(!parse_desktop(text, "image/png").unwrap().1);
+        assert!(!parse_desktop(&text.replace("Terminal=true", "NoDisplay=true"), "text/plain").unwrap().1);
     }
 
     #[test]
@@ -1079,6 +1189,41 @@ mod tests {
         assert_eq!(step(&rows, Some(3), 1), Some(0));
         assert_eq!(step(&rows, None, -1), Some(3));
         assert_eq!(step(&rows, Some(0), -1), Some(3));
-        assert_eq!(panel_height(true, &rows), 10. + 24. + 99.);
+        assert_eq!(panel_height(&rows), 14. + 3. * 32. + 13.);
+    }
+
+    fn labels(rows: &[Row]) -> Vec<&str> {
+        rows.iter().filter_map(|r| if let Row::Item(item) = r { Some(item.label.as_ref()) } else { None }).collect()
+    }
+
+    #[test]
+    fn first_item_follows_the_type() {
+        let caps = Caps { tar: true, terminal: Some("kitty".into()), nvim: true, imv: false };
+        let first = |name: &str, is_dir, picking| {
+            labels(&file_rows(&Path::new("/x").join(name), is_dir, false, picking, None, &caps))[0].to_string()
+        };
+        assert_eq!(first("flake.nix", false, false), "Open in nvim");
+        assert_eq!(first("palette.png", false, false), "Open"); // no imv
+        assert_eq!(first("film.mkv", false, false), "Open");
+        assert_eq!(first("docs", true, false), "Open");
+        assert_eq!(first("flake.nix", false, true), "Choose");
+        assert!(runs("\"/usr/bin/nvim\" %F", "nvim"));
+        assert!(runs("/usr/bin/kitty --class nvim-wrapper -e nvim %F", "nvim"));
+        assert!(!runs("/usr/bin/gedit %U", "nvim"));
+    }
+
+    #[test]
+    fn compress_from_several_folders() {
+        let paths = |list: &[&str]| list.iter().map(PathBuf::from).collect::<Vec<_>>();
+        assert_eq!(common_folder(&paths(&["/a/b/x", "/a/b/y"])), Some("/a/b".into()));
+        assert_eq!(common_folder(&paths(&["/a/b/x", "/a/c/d/y"])), Some("/a".into()));
+        assert_eq!(common_folder(&paths(&["/a/b/x", "/a/b"])), Some("/a".into()));
+        assert_eq!(common_folder(&[]), None);
+    }
+
+    #[test]
+    fn trash_offers_to_delete() {
+        assert_eq!(remove_item(&[PathBuf::from("/x/a")]).label, "Move to trash");
+        assert_eq!(remove_item(&[fs_model::trash_dir().join("a")]).label, "Delete for good");
     }
 }

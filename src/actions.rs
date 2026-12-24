@@ -128,6 +128,8 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-d", TogglePin, LIST),
         KeyBinding::new("ctrl-q", Quit, ANY),
     ]);
+    // overlays: the file menu promises this key, so it works in the list too
+    cx.bind_keys([KeyBinding::new("ctrl-c", CopyPath, LIST)]);
     crate::text_input::bind_keys(cx);
     crate::overlays::bind_keys(cx);
 }

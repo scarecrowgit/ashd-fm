@@ -32,18 +32,21 @@ use crate::theme::{Theme, ThemeName};
 
 fn main() {
     // ashd-fm [--theme lumen|ash] [--select] [path | file:// URI]
-    // ashd-fm --pick --out FILE [--multiple | --directory | --save] [path]   (file-chooser mode)
+    // ashd-fm --pick --out FILE [--multiple | --directory | --save] [--title TEXT] [path]   (file-chooser mode)
     // ashd-fm --dbus-service                                                 (org.freedesktop.FileManager1)
     let mut theme = ThemeName::Ash;
     let mut target: Option<PathBuf> = None;
     let mut select = false;
     let (mut pick, mut out, mut kind) = (false, None, picker::PickKind::File);
+    // overlays: what the asking application calls its dialog
+    let mut pick_title: Option<String> = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--theme" => theme = args.next().and_then(|t| ThemeName::from_label(&t)).unwrap_or(theme),
             "--select" => select = true,
             "--pick" => pick = true,
+            "--title" => pick_title = args.next().filter(|t| !t.trim().is_empty()),
             "--out" => out = args.next().map(PathBuf::from),
             "--multiple" => kind = picker::PickKind::Files,
             "--directory" => kind = picker::PickKind::Directory,
@@ -93,7 +96,7 @@ fn main() {
         .filter(|p| p.is_dir())
         .or_else(|| std::env::current_dir().ok())
         .unwrap_or_else(fs_model::home_dir);
-    let pick = pick.map(|(kind, out)| picker::PickRequest { kind, out, name: suggested_name });
+    let pick = pick.map(|(kind, out)| picker::PickRequest { kind, out, name: suggested_name, title: pick_title });
     let options = app::StartOptions { path: start, cursor_on, pick };
 
     Application::new().with_assets(assets::Assets).run(move |cx: &mut App| {
