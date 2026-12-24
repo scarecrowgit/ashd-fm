@@ -272,7 +272,7 @@ fn load_body(entry: &Entry) -> (PreviewBody, usize) {
     let md = match fs::metadata(&entry.path) {
         Ok(md) => md,
         Err(err) => {
-            let msg = if entry.is_symlink { "The link leads nowhere.".to_string() } else { io_message(&err) };
+            let msg = if entry.is_symlink { "The link leads nowhere.".to_string() } else { io_message(&err, &entry.path) };
             return (PreviewBody::Error(msg.into()), 0);
         }
     };
@@ -319,11 +319,11 @@ fn load_body(entry: &Entry) -> (PreviewBody, usize) {
     (body, 0)
 }
 
-fn io_message(err: &io::Error) -> String {
+fn io_message(err: &io::Error, path: &Path) -> String {
     match err.kind() {
         io::ErrorKind::PermissionDenied => "You are not allowed to read it.".into(),
         io::ErrorKind::NotFound => "It is not there any more.".into(),
-        _ => err.to_string(),
+        _ => format!("{}.", fs_model::error_words(err, path)),
     }
 }
 
@@ -386,7 +386,7 @@ pub(crate) fn run_with_timeout(program: &str, args: &[&OsStr], timeout: Duration
 fn load_folder(entry: &Entry) -> (PreviewBody, usize) {
     let rd = match fs::read_dir(&entry.path) {
         Ok(rd) => rd,
-        Err(err) => return (PreviewBody::Error(io_message(&err).into()), 0),
+        Err(err) => return (PreviewBody::Error(io_message(&err, &entry.path).into()), 0),
     };
     // Names + "is it a directory" only: no per-child stat until we know which ones we keep.
     let mut names: Vec<(bool, String, PathBuf)> = Vec::new();
@@ -513,7 +513,7 @@ fn sniff_is_text(path: &Path) -> bool {
 fn load_text(entry: &Entry) -> PreviewBody {
     let buf = match read_capped(&entry.path, MAX_TEXT_BYTES) {
         Ok(buf) => buf,
-        Err(err) => return PreviewBody::Error(io_message(&err).into()),
+        Err(err) => return PreviewBody::Error(io_message(&err, &entry.path).into()),
     };
     if buf.contains(&0) {
         return PreviewBody::Other { meta: base_meta(entry) };
@@ -1713,7 +1713,7 @@ pub(crate) fn tar_reader(format: ArchiveFormat, file: fs::File) -> io::Result<Bo
 }
 
 fn list_archive(path: &Path, format: ArchiveFormat) -> Result<Listing, String> {
-    let file = fs::File::open(path).map_err(|e| io_message(&e))?;
+    let file = fs::File::open(path).map_err(|e| io_message(&e, path))?;
     let mut listing = Listing::default();
     if format == ArchiveFormat::Zip {
         let mut zip = zip::ZipArchive::new(io::BufReader::new(file)).map_err(|_| "This zip archive cannot be read.".to_string())?;
@@ -1730,9 +1730,9 @@ fn list_archive(path: &Path, format: ArchiveFormat) -> Result<Listing, String> {
         }
         return Ok(listing);
     }
-    let reader = tar_reader(format, file).map_err(|e| e.to_string())?;
+    let reader = tar_reader(format, file).map_err(|e| io_message(&e, path))?;
     let mut archive = tar::Archive::new(DeadlineReader { inner: reader, until: Instant::now() + ARCHIVE_BUDGET });
-    let entries = archive.entries().map_err(|e| e.to_string())?;
+    let entries = archive.entries().map_err(|e| io_message(&e, path))?;
     let mut seen = 0usize;
     for member in entries {
         let member = match member {

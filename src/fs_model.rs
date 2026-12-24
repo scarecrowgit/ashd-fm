@@ -172,6 +172,49 @@ fn foreign_owner(path: &Path) -> Option<String> {
     .filter(|name| name != "nobody")
 }
 
+fn may(path: &Path, how: libc::c_int) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else { return false };
+    // SAFETY: `path` is a valid NUL-terminated string.
+    unsafe { libc::faccessat(libc::AT_FDCWD, path.as_ptr(), how, libc::AT_EACCESS) == 0 }
+}
+
+/// We may put things into the folder `dir` and take them out.
+pub fn can_write(dir: &Path) -> bool {
+    may(dir, libc::W_OK | libc::X_OK)
+}
+
+/// We may go into the folder `dir` and see what is there.
+pub fn can_enter(dir: &Path) -> bool {
+    may(dir, libc::R_OK | libc::X_OK)
+}
+
+/// What went wrong with `path`, in plain words and never as `os error N`.
+pub fn error_words(err: &std::io::Error, path: &Path) -> String {
+    use std::io::ErrorKind as Kind;
+    let name = short_name(path);
+    match err.kind() {
+        Kind::PermissionDenied => {
+            // Often it is the folder that is closed, not the thing in it.
+            let folder = path.parent().filter(|dir| dir.is_dir() && !can_write(dir));
+            let own = may(path, libc::F_OK) && !may(path, libc::R_OK);
+            format!("No access to {}", folder.filter(|_| !own).map_or(name, short_name))
+        }
+        Kind::NotFound => format!("{name} is not there any more"),
+        Kind::StorageFull | Kind::QuotaExceeded => "The disk is full".into(),
+        Kind::ReadOnlyFilesystem => format!("{name} is on a drive that can only be read"),
+        Kind::InvalidFilename => "This name is too long".into(),
+        Kind::FileTooLarge => format!("{name} is too big for this drive"),
+        Kind::AlreadyExists => format!("{name} is already there"),
+        Kind::DirectoryNotEmpty => format!("{name} is not empty"),
+        Kind::IsADirectory => format!("{name} is a folder"),
+        Kind::NotADirectory => format!("{name} is not in a folder"),
+        Kind::ResourceBusy | Kind::ExecutableFileBusy => format!("{name} is in use"),
+        Kind::InvalidData | Kind::UnexpectedEof => format!("{name} is damaged"),
+        _ => format!("{name} could not be read or written"),
+    }
+}
+
 /// Read a directory (blocking — call it from the background executor). `found` is set to the
 /// number of items as soon as their names are known; reading what they are takes longer.
 pub fn read_dir(path: &Path, found: &AtomicUsize) -> Result<Vec<Entry>, DirError> {
@@ -183,7 +226,7 @@ pub fn read_dir(path: &Path, found: &AtomicUsize) -> Result<Vec<Entry>, DirError
     let rd = rd.map_err(|e| match e.kind() {
         std::io::ErrorKind::PermissionDenied => DirError::PermissionDenied { owner: foreign_owner(path) },
         std::io::ErrorKind::NotFound => DirError::NotFound,
-        _ => DirError::Other(e.to_string()),
+        _ => DirError::Other(format!("{}.", error_words(&e, path))),
     })?;
     let paths: Vec<PathBuf> = rd.filter_map(|e| e.ok()).map(|e| e.path()).collect();
     found.store(paths.len(), AtomicOrdering::Relaxed);
@@ -472,6 +515,39 @@ mod tests {
         }
         let gone = trash_dir().join("no such folder");
         assert_eq!(read_dir(&gone, &found).map(|entries| entries.len()), Err(DirError::NotFound));
+    }
+
+    #[test]
+    fn errors_are_said_in_words() {
+        let say = |code| error_words(&std::io::Error::from_raw_os_error(code), Path::new("/no such/notes.txt"));
+        for code in 1..=140 {
+            let text = say(code);
+            assert!(!text.is_empty() && !text.contains("os error"), "{code}: {text}");
+        }
+        assert_eq!(say(libc::EACCES), "No access to notes.txt");
+        assert_eq!(say(libc::ENOENT), "notes.txt is not there any more");
+        assert_eq!(say(libc::ENOSPC), "The disk is full");
+        assert_eq!(say(libc::ENAMETOOLONG), "This name is too long");
+        // An error that carries another one says no more than the rest.
+        let inner = std::io::Error::other(std::io::Error::from_raw_os_error(5).to_string());
+        assert!(!error_words(&inner, Path::new("/a")).contains("os error"));
+    }
+
+    #[test]
+    fn a_closed_folder_is_named() {
+        // SAFETY: geteuid has no preconditions.
+        if unsafe { libc::geteuid() } == 0 {
+            return; // root may write anywhere
+        }
+        let dir = std::env::temp_dir().join(format!("ashd-fm-closed-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        assert!(can_write(&dir));
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)).unwrap();
+        assert!(!can_write(&dir) && can_enter(&dir));
+        let err = fs::write(dir.join("a"), "x").unwrap_err();
+        assert_eq!(error_words(&err, &dir.join("a")), format!("No access to {}", short_name(&dir)));
+        fs::remove_dir(&dir).unwrap();
+        assert!(!can_write(&dir));
     }
 
     #[test]

@@ -16,6 +16,7 @@ use std::{
 };
 
 use super::TransferKind;
+use crate::fs_model::{can_write, error_words};
 
 /// Copy buffer: 128 KiB.
 const CHUNK: usize = 128 * 1024;
@@ -176,8 +177,12 @@ fn name_of(path: &Path) -> String {
     path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| path.display().to_string())
 }
 
-fn fail(path: &Path, err: impl std::fmt::Display) -> Stop {
-    Stop::Failed(format!("{}: {err}", name_of(path)))
+fn fail(path: &Path, err: io::Error) -> Stop {
+    Stop::Failed(error_words(&err, path))
+}
+
+fn taken(path: &Path) -> Stop {
+    Stop::Failed(format!("{} is already there", name_of(path)))
 }
 
 /// Total bytes and number of files (symlinks count as files) under `path`.
@@ -238,24 +243,24 @@ impl Engine<'_> {
     /// trash (it may hold a lot), a file or symlink is simply removed.
     fn displace(&self, dst: &Path) -> Result<(), Stop> {
         match fs::symlink_metadata(dst) {
-            Ok(meta) if meta.is_dir() => trash::delete(dst).map_err(|e| fail(dst, e)),
+            Ok(meta) if meta.is_dir() => trash::delete(dst).map_err(|e| Stop::Failed(super::trash_words(&e, dst))),
             Ok(_) => fs::remove_file(dst).map_err(|e| fail(dst, e)),
             Err(_) => Ok(()),
         }
     }
 
-    fn pump(&mut self, input: &mut File, output: &mut File) -> Result<(), Stop> {
+    fn pump(&mut self, input: (&mut File, &Path), output: (&mut File, &Path)) -> Result<(), Stop> {
         let mut buf = std::mem::take(&mut self.buf);
         let result = (|| -> Result<(), Stop> {
             loop {
                 self.checkpoint()?;
-                let n = match input.read(&mut buf) {
+                let n = match input.0.read(&mut buf) {
                     Ok(0) => return Ok(()),
                     Ok(n) => n,
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                    Err(e) => return Err(Stop::Failed(format!("read failed: {e}"))),
+                    Err(e) => return Err(fail(input.1, e)),
                 };
-                output.write_all(&buf[..n]).map_err(|e| Stop::Failed(format!("write failed: {e}")))?;
+                output.0.write_all(&buf[..n]).map_err(|e| fail(output.1, e))?;
                 self.bytes += n as u64;
                 self.report();
             }
@@ -267,7 +272,7 @@ impl Engine<'_> {
     fn copy_file(&mut self, src: &Path, dst: &Path, meta: &fs::Metadata, replace: bool) -> Result<(), Stop> {
         let occupied = exists(dst);
         if occupied && !replace {
-            return Err(fail(dst, "already exists"));
+            return Err(taken(dst));
         }
         // A replacement is written beside the target and renamed over it when complete.
         let target = if occupied { dst.with_file_name(format!(".{}.fm-part", name_of(dst))) } else { dst.to_path_buf() };
@@ -280,11 +285,8 @@ impl Engine<'_> {
             .create_new(true)
             .mode(meta.mode() & 0o777)
             .open(&target)
-            .map_err(|e| fail(&target, e))?;
-        let mut result = self.pump(&mut input, &mut output).map_err(|stop| match stop {
-            Stop::Failed(msg) => fail(src, msg),
-            other => other,
-        });
+            .map_err(|e| fail(dst, e))?;
+        let mut result = self.pump((&mut input, src), (&mut output, dst));
         if result.is_ok() {
             if let Ok(mtime) = meta.modified() {
                 let _ = output.set_modified(mtime);
@@ -321,7 +323,7 @@ impl Engine<'_> {
             let link = fs::read_link(src).map_err(|e| fail(src, e))?;
             if exists(dst) {
                 if !replace {
-                    return Err(fail(dst, "already exists"));
+                    return Err(taken(dst));
                 }
                 self.displace(dst)?;
             }
@@ -336,7 +338,7 @@ impl Engine<'_> {
                     self.displace(dst)?;
                     fs::create_dir(dst).map_err(|e| fail(dst, e))?;
                 }
-                Ok(_) => return Err(fail(dst, "already exists")),
+                Ok(_) => return Err(taken(dst)),
                 Err(_) => fs::create_dir(dst).map_err(|e| fail(dst, e))?,
             }
             for child in fs::read_dir(src).map_err(|e| fail(src, e))? {
@@ -360,7 +362,7 @@ impl Engine<'_> {
     /// `rename`, falling back to copy + delete across filesystems.
     fn rename_or_copy(&mut self, src: &Path, dst: &Path, replace: bool) -> Result<(), Stop> {
         if !replace && exists(dst) {
-            return Err(fail(dst, "already exists"));
+            return Err(taken(dst));
         }
         let (bytes, files) = tree_size(src, None);
         match fs::rename(src, dst) {
@@ -373,9 +375,13 @@ impl Engine<'_> {
             Err(e) if e.raw_os_error() == Some(EXDEV) => {
                 self.copy_item(src, dst, replace)?;
                 // The copy is complete (any error returned above): only now drop the source.
-                remove_tree(src).map_err(|e| fail(src, format!("copied, but the original could not be removed: {e}")))
+                remove_tree(src).map_err(|e| {
+                    let why = error_words(&e, src);
+                    Stop::Failed(format!("{} was copied, but the original is still there. {why}", name_of(src)))
+                })
             }
-            Err(e) => Err(fail(src, e)),
+            // The folder it goes to may be the closed one.
+            Err(e) => Err(fail(if dst.parent().is_some_and(|dir| !can_write(dir)) { dst } else { src }, e)),
         }
     }
 
@@ -385,7 +391,7 @@ impl Engine<'_> {
             return self.rename_or_copy(src, dst, false);
         };
         if !replace {
-            return Err(fail(dst, "already exists"));
+            return Err(taken(dst));
         }
         let src_meta = fs::symlink_metadata(src).map_err(|e| fail(src, e))?;
         if src_meta.is_dir() && dst_meta.is_dir() {
@@ -407,7 +413,7 @@ impl Engine<'_> {
     fn link_item(&mut self, src: &Path, dst: &Path, replace: bool) -> Result<(), Stop> {
         if exists(dst) {
             if !replace {
-                return Err(fail(dst, "already exists"));
+                return Err(taken(dst));
             }
             self.displace(dst)?;
         }

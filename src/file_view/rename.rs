@@ -1,12 +1,13 @@
 //! Inline rename (SPEC §6): the name cell of the cursor row / tile becomes a text field with
 //! the stem pre-selected and the extension protected.
 
-use std::{fs, io, path::PathBuf};
+use std::{fs, path::PathBuf};
 
 use gpui::{AnyElement, Context, Div, Entity, Focusable, Window, deferred, div, prelude::*, px};
 
 use crate::{
     app::FmApp,
+    fs_model,
     text_input::{TextInput, TextInputEvent},
     theme::{ROW_H, theme},
     ui::small,
@@ -51,20 +52,6 @@ impl Problem {
             }
             Problem::Failed(reason) => format!("{reason}. Esc keeps the old name."),
         }
-    }
-}
-
-/// Why a rename failed, in plain words.
-fn reason(err: &io::Error) -> &'static str {
-    match err.kind() {
-        io::ErrorKind::PermissionDenied => "You may not change names in this folder",
-        io::ErrorKind::NotFound => "It is not here any more",
-        io::ErrorKind::InvalidFilename => "This name is too long",
-        io::ErrorKind::InvalidInput => "This name cannot be used",
-        io::ErrorKind::ReadOnlyFilesystem => "This drive can only be read",
-        io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded => "There is no room left on the drive",
-        io::ErrorKind::ResourceBusy => "It is in use",
-        _ => "It could not be renamed",
     }
 }
 
@@ -219,7 +206,7 @@ fn commit(app: &mut FmApp, window: &mut Window, cx: &mut Context<FmApp>) {
             }
             app.focus_list(window);
         }
-        Err(err) => state.problem = Some(Problem::Failed(reason(&err).into())),
+        Err(err) => state.problem = Some(Problem::Failed(fs_model::error_words(&err, &state.path))),
     }
 }
 
@@ -298,15 +285,5 @@ mod tests {
         }
         assert!(text(false, true).starts_with("A folder named docs is already here."));
         assert!(text(true, false).starts_with("A file named docs is already here."));
-    }
-
-    #[test]
-    fn errors_are_said_in_words() {
-        // EPERM, ENOENT, EACCES, EBUSY, EISDIR, EROFS, ENAMETOOLONG, ENOTEMPTY and one unknown.
-        for code in [1, 2, 13, 16, 21, 30, 36, 39, 9999] {
-            let text = reason(&io::Error::from_raw_os_error(code));
-            assert!(!text.contains("os error") && !text.contains("(os"), "{text}");
-        }
-        assert_eq!(reason(&io::Error::from_raw_os_error(36)), "This name is too long");
     }
 }

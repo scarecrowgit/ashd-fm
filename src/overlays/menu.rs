@@ -799,6 +799,19 @@ fn common_folder(paths: &[PathBuf]) -> Option<PathBuf> {
     Some(common)
 }
 
+/// Why `tar` could not write an archive into `folder`; its own last line only says that it stops.
+fn tar_words(stderr: &str, folder: &Path) -> String {
+    if !fs_model::can_write(folder) {
+        format!("No access to {}", fs_model::short_name(folder))
+    } else if stderr.contains("No space left") {
+        "The disk is full".into()
+    } else if stderr.contains("Permission denied") {
+        "No access to some of the files".into()
+    } else {
+        "The archive could not be written".into()
+    }
+}
+
 /// `tar --zstd -cf <name>.tar.zst` next to the items, in the background. Items from several
 /// folders (a search, a tag) keep their folders inside the archive, which lands in the current
 /// folder.
@@ -831,10 +844,9 @@ pub(super) fn compress(app: &mut FmApp, paths: Vec<PathBuf>, cx: &mut Context<Fm
                 Ok(o) if o.status.success() => Ok(out),
                 Ok(o) => {
                     let _ = fs::remove_file(&out);
-                    let stderr = String::from_utf8_lossy(&o.stderr);
-                    Err(stderr.lines().last().unwrap_or("tar failed").trim().to_string())
+                    Err(tar_words(&String::from_utf8_lossy(&o.stderr), &parent))
                 }
-                Err(e) => Err(e.to_string()),
+                Err(e) => Err(fs_model::error_words(&e, Path::new("tar"))),
             }
         }
     });

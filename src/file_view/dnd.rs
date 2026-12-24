@@ -147,6 +147,8 @@ pub struct Lit {
     paths: Vec<PathBuf>,
     /// A folder is among `paths`.
     folders: bool,
+    /// We may write there. If not it stays dark and takes nothing; the chip says why.
+    allowed: bool,
 }
 
 /// The lit target, for the chip at the pointer: that is a view of its own.
@@ -190,7 +192,7 @@ impl DropState {
     }
 
     pub fn is_lit(&self, target: &Target) -> bool {
-        self.lit.borrow().as_ref().is_some_and(|lit| lit.target == *target)
+        self.lit.borrow().as_ref().is_some_and(|lit| lit.allowed && lit.target == *target)
     }
 
     /// The dragged folders, for "Drop to pin".
@@ -214,14 +216,15 @@ impl DropState {
     }
 
     /// The answer of the topmost target under the pointer: it lights up if the drop would act on
-    /// `paths` there, and stays dark if there are none. True if another target is lit now.
-    fn answer(&mut self, target: Target, paths: Vec<PathBuf>) -> bool {
+    /// `paths` there (and may: `allowed`), and stays dark if there are none. True if it is another
+    /// target than before.
+    fn answer(&mut self, target: Target, paths: Vec<PathBuf>, allowed: bool) -> bool {
         if std::mem::replace(&mut self.answered, true) || paths.is_empty() {
             return false;
         }
         let folders = self.payload.as_ref().is_some_and(|payload| paths.iter().any(|p| payload.folders.contains(p)));
         let changed = self.before.as_ref() != Some(&target);
-        *self.lit.borrow_mut() = Some(Lit { target, paths, folders });
+        *self.lit.borrow_mut() = Some(Lit { target, paths, folders, allowed });
         if changed {
             self.generation += 1;
         }
@@ -269,6 +272,9 @@ fn words(lit: &Lit, kind: TransferKind) -> (&'static str, String, String) {
     };
     let what = describe(&lit.paths, noun);
     match &lit.target.action {
+        DropAction::Into(dest) if !lit.allowed => {
+            ("", format!("No access to {}", fs_model::short_name(dest)), String::new())
+        }
         DropAction::Into(dest) => (kind.noun(), what, format!("\u{a0}to {}", fs_model::short_name(dest))),
         DropAction::Pin => ("Pin", what, String::new()),
         DropAction::Tag(tag) => ("Tag", what, format!("\u{a0}{}", fs_model::tag_label(tag))),
@@ -305,9 +311,9 @@ impl Render for DragGhost {
         let lit = self.lit.borrow();
         let words = lit.as_ref().map(|lit| words(lit, kind));
         let moves = kind == TransferKind::Move
-            && lit.as_ref().is_some_and(|lit| matches!(lit.target.action, DropAction::Into(_)));
+            && lit.as_ref().filter(|lit| lit.allowed).is_some_and(|lit| matches!(lit.target.action, DropAction::Into(_)));
         let (verb, what, place) = match words {
-            Some((verb, what, place)) => (Some(verb), what.into(), place),
+            Some((verb, what, place)) => (Some(verb).filter(|verb| !verb.is_empty()), what.into(), place),
             None => (None, self.label.clone(), String::new()),
         };
         div().pl(self.offset.x + px(14.)).pt(self.offset.y + px(8.)).child(
@@ -358,12 +364,18 @@ fn offer(app: &mut FmApp, target: &Target, cx: &mut Context<FmApp>) {
             payload.paths.iter().filter(|path| !sidebar::tags_for(app, path).contains(tag)).cloned().collect()
         }
     };
-    if !app.files.drop.answer(target.clone(), paths) {
+    let allowed = match &target.action {
+        DropAction::Into(dest) => paths.is_empty() || fs_model::can_write(dest),
+        _ => true,
+    };
+    if !app.files.drop.answer(target.clone(), paths, allowed) {
         return;
     }
     if let DropAction::Into(path) = &target.action
         && target.spot.springs_open()
         && app.cwd() != path
+        // One may pass through a folder that takes nothing itself.
+        && (allowed || fs_model::can_enter(path))
     {
         let (generation, path) = (app.files.drop.generation, path.clone());
         cx.spawn(async move |this, cx| {
@@ -393,7 +405,7 @@ pub fn release(app: &mut FmApp, _: &DragPayload, window: &mut Window, cx: &mut C
     let lit = app.files.drop.lit.borrow_mut().take();
     app.files.drop.clear();
     cx.notify();
-    let Some(Lit { target, paths, .. }) = lit else { return };
+    let Some(Lit { target, paths, .. }) = lit.filter(|lit| lit.allowed) else { return };
     match target.action {
         DropAction::Into(dest) => ops::start_transfer(app, paths, dest, kind_for(window.modifiers()), cx),
         DropAction::Pin => sidebar::pin_all(app, &paths, cx),
@@ -648,7 +660,7 @@ mod tests {
     fn hover(drop: &mut DropState, x: f32, y: f32, under: &[(&Target, &[&str])]) {
         drop.moved(at(x, y));
         for (target, list) in under {
-            drop.answer((*target).clone(), paths(list));
+            drop.answer((*target).clone(), paths(list), true);
         }
     }
 
@@ -670,6 +682,20 @@ mod tests {
         // Beside every target.
         hover(&mut drop, 10., 99., &[]);
         assert!(drop.lit.borrow().is_none());
+    }
+
+    #[test]
+    fn a_closed_folder_does_not_light() {
+        let mut drop = DropState::default();
+        let ro = Target::folder(Spot::Row, "/a/ro");
+        drop.moved(at(1., 1.));
+        assert!(drop.answer(ro.clone(), paths(&["/f"]), false));
+        assert!(!drop.is_lit(&ro));
+        let lit = drop.lit.borrow().clone().unwrap();
+        assert_eq!(words(&lit, TransferKind::Move).1, "No access to ro");
+        // Nor does what is behind it.
+        assert!(!drop.answer(Target::folder(Spot::Files, "/a"), paths(&["/f"]), true));
+        assert!(!drop.is_lit(&Target::folder(Spot::Files, "/a")));
     }
 
     #[test]
@@ -720,7 +746,7 @@ mod tests {
     #[test]
     fn the_chip_says_what_a_release_does() {
         let say = |action: DropAction, list: &[&str], folders, kind| {
-            let lit = Lit { target: Target { spot: Spot::Row, action }, paths: paths(list), folders };
+            let lit = Lit { target: Target { spot: Spot::Row, action }, paths: paths(list), folders, allowed: true };
             let (verb, what, place) = words(&lit, kind);
             format!("{verb} {what}{place}").replace('\u{a0}', " ")
         };

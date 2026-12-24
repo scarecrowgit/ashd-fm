@@ -22,6 +22,7 @@ use gpui::{AppContext, Context};
 
 use crate::{
     app::FmApp,
+    fs_model::{can_write, error_words},
     ops::{exists, name_of, numbered_name, plural},
     overlays::{self, Toast},
     preview_content::{ArchiveFormat, tar_reader},
@@ -130,26 +131,26 @@ pub fn extract_into(archive: &Path, parent: &Path) -> Result<PathBuf, String> {
             Ok(()) => Ok(dest),
             Err(err) => {
                 let _ = fs::remove_file(&part);
-                Err(err.to_string())
+                Err(error_words(&err, if can_write(parent) { archive } else { &dest }))
             }
         };
     }
 
     let scratch = scratch_path(parent, stem);
-    fs::create_dir(&scratch).map_err(|e| e.to_string())?;
+    fs::create_dir(&scratch).map_err(|e| error_words(&e, &scratch))?;
     let placed = unpack(archive, kind, &scratch).and_then(|()| {
-        let items: Vec<_> = fs::read_dir(&scratch).map_err(|e| e.to_string())?.flatten().map(|e| e.file_name()).collect();
+        let items: Vec<_> = fs::read_dir(&scratch).map_err(|e| error_words(&e, archive))?.flatten().map(|e| e.file_name()).collect();
         match items.as_slice() {
             [] => Err("the archive is empty".to_string()),
             [only] if !exists(&parent.join(only)) => {
                 let dest = parent.join(only);
-                fs::rename(scratch.join(only), &dest).map_err(|e| e.to_string())?;
+                fs::rename(scratch.join(only), &dest).map_err(|e| error_words(&e, &dest))?;
                 let _ = fs::remove_dir(&scratch);
                 Ok(dest)
             }
             _ => {
                 let dest = parent.join(free(stem, true));
-                fs::rename(&scratch, &dest).map_err(|e| e.to_string())?;
+                fs::rename(&scratch, &dest).map_err(|e| error_words(&e, &dest))?;
                 Ok(dest)
             }
         }
@@ -171,16 +172,17 @@ fn unpack(archive: &Path, kind: Kind, dest: &Path) -> Result<(), String> {
     match kind {
         Kind::Zip => unzip(archive, dest).or_else(|err| {
             // e.g. a compression method the zip crate was built without: try the tools.
-            fs::remove_dir_all(dest).and_then(|()| fs::create_dir(dest)).map_err(|e| e.to_string())?;
+            fs::remove_dir_all(dest).and_then(|()| fs::create_dir(dest)).map_err(|e| error_words(&e, archive))?;
             external(archive, kind, dest).map_err(|_| err)
         }),
         Kind::Tar(format) => {
-            let reader = tar_reader(format, fs::File::open(archive).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+            let words = |e: io::Error| error_words(&e, archive);
+            let reader = tar_reader(format, fs::File::open(archive).map_err(words)?).map_err(words)?;
             let mut tar = tar::Archive::new(reader);
             tar.set_overwrite(false);
             // `unpack` skips absolute and `..` paths and never writes through a symlink
             // that leads outside `dest`.
-            tar.unpack(dest).map_err(|e| e.to_string())
+            tar.unpack(dest).map_err(words)
         }
         Kind::SevenZip | Kind::Rar => external(archive, kind, dest),
         Kind::Single(_) => unreachable!("single files are decoded by extract_one"),
@@ -188,15 +190,15 @@ fn unpack(archive: &Path, kind: Kind, dest: &Path) -> Result<(), String> {
 }
 
 fn unzip(archive: &Path, dest: &Path) -> Result<(), String> {
-    let file = fs::File::open(archive).map_err(|e| e.to_string())?;
-    let mut zip = zip::ZipArchive::new(io::BufReader::new(file)).map_err(|e| e.to_string())?;
+    let file = fs::File::open(archive).map_err(|e| error_words(&e, archive))?;
+    let mut zip = zip::ZipArchive::new(io::BufReader::new(file)).map_err(|e| zip_words(e, archive))?;
     // Symlinks are created last, so no file is ever written through one.
     let mut links = Vec::new();
     for ix in 0..zip.len() {
-        let mut entry = zip.by_index(ix).map_err(|e| e.to_string())?;
+        let mut entry = zip.by_index(ix).map_err(|e| zip_words(e, archive))?;
         let Some(relative) = entry.enclosed_name() else { continue }; // absolute or `..`
         let out = dest.join(relative);
-        let io_err = |e: io::Error| format!("{}: {e}", entry_name(&out, dest));
+        let io_err = |e: io::Error| error_words(&e, &out);
         if entry.is_dir() {
             fs::create_dir_all(&out).map_err(io_err)?;
             continue;
@@ -211,7 +213,7 @@ fn unzip(archive: &Path, dest: &Path) -> Result<(), String> {
             continue;
         }
         let mut file = fs::File::create_new(&out).map_err(io_err)?;
-        io::copy(&mut entry, &mut file).map_err(|e| e.to_string())?;
+        io::copy(&mut entry, &mut file).map_err(io_err)?;
         if let Some(mode) = entry.unix_mode() {
             let _ = fs::set_permissions(&out, fs::Permissions::from_mode(mode & 0o777));
         }
@@ -222,8 +224,14 @@ fn unzip(archive: &Path, dest: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn entry_name(path: &Path, root: &Path) -> String {
-    path.strip_prefix(root).unwrap_or(path).display().to_string()
+fn zip_words(err: zip::result::ZipError, archive: &Path) -> String {
+    use zip::result::ZipError;
+    match err {
+        ZipError::Io(err) => error_words(&err, archive),
+        ZipError::UnsupportedArchive(what) if what == ZipError::PASSWORD_REQUIRED => "it needs a password".into(),
+        ZipError::UnsupportedArchive(_) => "it is packed in a way that is not supported".into(),
+        _ => "the archive is damaged".into(),
+    }
 }
 
 /// Unpack with the first installed external tool that handles `kind`.
@@ -243,7 +251,7 @@ fn external(archive: &Path, kind: Kind, dest: &Path) -> Result<(), String> {
         "unzip" => command.arg("-q").arg(archive).arg("-d").arg(dest),
         _ => command.arg("-xf").arg(archive).arg("-C").arg(dest),
     };
-    let output = command.stdin(Stdio::null()).output().map_err(|e| format!("{tool}: {e}"))?;
+    let output = command.stdin(Stdio::null()).output().map_err(|e| error_words(&e, Path::new(tool)))?;
     if output.status.success() {
         return Ok(());
     }

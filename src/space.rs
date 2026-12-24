@@ -428,7 +428,7 @@ pub fn render(app: &mut FmApp, window: &mut Window, cx: &mut Context<FmApp>) -> 
         Some(Err(err)) => page.child(div().flex_none().text_color(t.fg_muted).child(match err.kind() {
             io::ErrorKind::PermissionDenied => "You have no access to this folder, so its size is not known.".to_string(),
             io::ErrorKind::NotFound => "This folder is not there any more.".to_string(),
-            _ => format!("This folder could not be read: {err}"),
+            _ => format!("{}.", fs_model::error_words(err, &level.path)),
         })),
         Some(Ok(scan)) if scan.children.is_empty() => {
             page.child(div().flex_none().text_color(t.fg_muted).child("Nowhere: this folder is empty."))

@@ -219,7 +219,7 @@ fn open_as_root(app: &mut FmApp, path: std::path::PathBuf, cx: &mut Context<FmAp
     cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
     let mut child = match cmd.spawn() {
         Ok(child) => child,
-        Err(err) => return crate::overlays::toast_error(app, format!("Could not ask for the password: {err}"), cx),
+        Err(err) => return crate::overlays::toast_error(app, format!("Could not ask for the password: {}", fs_model::error_words(&err, Path::new("pkexec"))), cx),
     };
     // pkexec returns when the root window closes; 126/127 mean the request was refused.
     let wait = smol::unblock(move || child.wait());

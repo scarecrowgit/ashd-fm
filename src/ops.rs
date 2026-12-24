@@ -215,6 +215,24 @@ pub(crate) fn describe(paths: &[PathBuf]) -> String {
     }
 }
 
+/// Why the trash could not take or give back `path`, in plain words.
+fn trash_words(err: &trash::Error, path: &Path) -> String {
+    match err {
+        trash::Error::FileSystem { path, source } => fs_model::error_words(source, path),
+        trash::Error::Os { code, .. } => fs_model::error_words(&std::io::Error::from_raw_os_error(*code), path),
+        trash::Error::RestoreCollision { path, .. } | trash::Error::RestoreTwins { path, .. } => {
+            format!("{} is already there", name_of(path))
+        }
+        trash::Error::CouldNotAccess { .. } | trash::Error::CanonicalizePath { .. } if transfer::exists(path) => {
+            format!("No access to {}", name_of(path))
+        }
+        trash::Error::CouldNotAccess { .. } | trash::Error::CanonicalizePath { .. } => {
+            format!("{} is not there any more", name_of(path))
+        }
+        _ => "The trash cannot be used".into(),
+    }
+}
+
 /// Run a detached GUI program without leaving a zombie behind.
 pub(crate) fn spawn_detached(mut command: Command) -> bool {
     command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
@@ -349,8 +367,8 @@ fn start_job(
             let _ = events.send_blocking(Event::Finished(result));
         }
     });
-    if let Err(err) = spawned {
-        let _ = events_tx.try_send(Event::Finished(Err(Stop::Failed(format!("could not start a worker: {err}")))));
+    if spawned.is_err() {
+        let _ = events_tx.try_send(Event::Finished(Err(Stop::Failed("the computer has no room for one more job".into()))));
     }
     drop(events_tx);
 
@@ -554,12 +572,13 @@ pub fn undo(app: &mut FmApp, op: UndoOp, cx: &mut Context<FmApp>) {
             UndoOp::Created(paths) => {
                 let existing: Vec<PathBuf> = paths.into_iter().filter(|p| transfer::exists(p)).collect();
                 let n = existing.len();
-                trash::delete_all(&existing).map(|_| n).map_err(|e| e.to_string())
+                trash::delete_all(&existing).map(|_| n).map_err(|e| trash_words(&e, existing.first().unwrap_or(&cwd)))
             }
             UndoOp::Moved(pairs) => transfer::move_back(&pairs),
             UndoOp::Trashed(items) => {
                 let n = items.len();
-                trash::os_limited::restore_all(items).map(|_| n).map_err(|e| e.to_string())
+                let first = items.first().map(|item| item.original_path()).unwrap_or_default();
+                trash::os_limited::restore_all(items).map(|_| n).map_err(|e| trash_words(&e, &first))
             }
         };
         (result, back)
@@ -589,6 +608,13 @@ pub fn undo(app: &mut FmApp, op: UndoOp, cx: &mut Context<FmApp>) {
 
 // ── trash & delete ───────────────────────────────────────────────────────────
 
+/// Why `path` cannot be taken out of its folder, if that is closed. Asked first: the trash would
+/// keep a copy of what stays, and a deleted folder would lose what is in it before it fails.
+fn held_back(path: &Path) -> Option<String> {
+    let folder = path.parent()?;
+    (transfer::exists(path) && !fs_model::can_write(folder)).then(|| format!("No access to {}", fs_model::short_name(folder)))
+}
+
 /// Move `paths` to the XDG trash.
 pub fn trash_paths(app: &mut FmApp, paths: Vec<PathBuf>, cx: &mut Context<FmApp>) {
     if paths.is_empty() {
@@ -605,10 +631,14 @@ pub fn trash_paths(app: &mut FmApp, paths: Vec<PathBuf>, cx: &mut Context<FmApp>
         let mut done: Vec<PathBuf> = Vec::new();
         let mut error = None;
         for path in &paths {
+            if let Some(why) = held_back(path) {
+                error.get_or_insert(why);
+                continue;
+            }
             match trash::delete(path) {
                 Ok(()) => done.push(path.clone()),
                 Err(e) => {
-                    error.get_or_insert(format!("{}: {e}", name_of(path)));
+                    error.get_or_insert(trash_words(&e, path));
                 }
             }
         }
@@ -659,6 +689,10 @@ pub fn delete_permanently(_app: &mut FmApp, paths: Vec<PathBuf>, cx: &mut Contex
         let mut gone: Vec<PathBuf> = Vec::new();
         let mut error = None;
         for path in &paths {
+            if let Some(why) = held_back(path) {
+                error.get_or_insert(why);
+                continue;
+            }
             match transfer::remove_tree(path) {
                 Ok(()) => {
                     // The trash's note about it would stay behind.
@@ -668,7 +702,7 @@ pub fn delete_permanently(_app: &mut FmApp, paths: Vec<PathBuf>, cx: &mut Contex
                     gone.push(path.clone())
                 }
                 Err(e) => {
-                    error.get_or_insert(format!("{}: {e}", name_of(path)));
+                    error.get_or_insert(fs_model::error_words(&e, path));
                 }
             }
         }
@@ -679,7 +713,7 @@ pub fn delete_permanently(_app: &mut FmApp, paths: Vec<PathBuf>, cx: &mut Contex
         this.update(cx, |app, cx| {
             sidebar::forget_paths(app, &gone, cx);
             match error {
-                Some(message) => overlays::toast_error(app, format!("Could not delete {message}"), cx),
+                Some(message) => overlays::toast_error(app, format!("Could not delete: {message}"), cx),
                 None => overlays::toast(app, format!("Deleted {} for good", describe(&gone)), cx),
             }
             let dirs: Vec<&Path> = dirs.iter().map(PathBuf::as_path).collect();
@@ -700,7 +734,6 @@ fn create_new(app: &mut FmApp, folder: bool, cx: &mut Context<FmApp>) {
         let dir = dir.clone();
         async move {
             let base = if folder { "untitled folder" } else { "untitled" };
-            let mut last = None;
             // Retry if something grabs the name between the check and the create.
             for _ in 0..4 {
                 let path = dir.join(transfer::unique_name(base, |n| transfer::exists(&dir.join(n))));
@@ -711,11 +744,11 @@ fn create_new(app: &mut FmApp, folder: bool, cx: &mut Context<FmApp>) {
                 };
                 match made {
                     Ok(()) => return Ok(path),
-                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => last = Some(e),
-                    Err(e) => return Err(e.to_string()),
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                    Err(e) => return Err(fs_model::error_words(&e, &path)),
                 }
             }
-            Err(last.map(|e| e.to_string()).unwrap_or_default())
+            Err(format!("{base} is already there"))
         }
     });
     cx.spawn(async move |this, cx| {
@@ -806,6 +839,22 @@ mod tests {
         // Moved on since, or shown elsewhere.
         assert_eq!(cursor_after(Some(a), Some(b), &created, cwd), None);
         assert_eq!(cursor_after(Some(a), Some(a), &created, Path::new("/e")), None);
+    }
+
+    #[test]
+    fn nothing_leaves_a_closed_folder() {
+        use std::os::unix::fs::PermissionsExt;
+        // SAFETY: geteuid has no preconditions.
+        if unsafe { libc::geteuid() } == 0 {
+            return; // root may write anywhere
+        }
+        let dir = std::env::temp_dir().join(format!("ashd-fm-held-{}", std::process::id()));
+        fs::create_dir_all(dir.join("in")).unwrap();
+        assert_eq!(held_back(&dir.join("in")), None);
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)).unwrap();
+        assert_eq!(held_back(&dir.join("in")), Some(format!("No access to {}", name_of(&dir))));
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
