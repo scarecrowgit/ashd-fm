@@ -759,6 +759,10 @@ impl FmApp {
     // ── action handlers owned by the shell ───────────────────────────────────
 
     fn step(&self) -> isize {
+        // pane: in Quick Look the arrows go to the next file, also over the grid.
+        if self.quicklook.is_open() {
+            return 1;
+        }
         match self.shown_view() {
             ViewMode::List => 1,
             ViewMode::Grid => self.files.grid_columns.max(1) as isize,

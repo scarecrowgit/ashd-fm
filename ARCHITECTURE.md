@@ -39,10 +39,10 @@ window. Each region is a module exposing:
 | file | region | owner |
 |---|---|---|
 | `app.rs` `main.rs` `actions.rs` `theme.rs` `ui.rs` `icons.rs` `fs_model.rs` `text_input.rs` `assets.rs` `chrome.rs` | shell, tokens, shared kit | **shared — see rules** |
-| `sidebar.rs` `git.rs` | sidebar §4.1, git status | sidebar agent |
+| `sidebar.rs` `git.rs` | sidebar §4.1, git status, the note about one file (`git::note`) | sidebar agent |
 | `toolbar.rs` | header: title, path field, filter, search inside folders, sort menu | toolbar agent |
 | `file_view.rs` | list §4.3, grid §4.4, states §6, rename, selection bar, drag & drop | file-view agent |
-| `preview_content.rs` `preview.rs` | preview data + pane §4.5 | preview agent |
+| `preview_content.rs` `preview.rs` | preview data (`sentence`, `kind_name`), details pane, and the rows Quick Look shares with it | preview agent |
 | `quicklook.rs` | Quick Look §5 | quicklook agent |
 | `space.rs` `space/scan.rs` | "Where did the space go?": what takes the room inside a folder; `space::link` / `space::open`. Takes the keyboard while open | space agent |
 | `ops.rs` `overlays.rs` | operations, menus, dialogs, toasts, key hints §6–7 | ops agent |
