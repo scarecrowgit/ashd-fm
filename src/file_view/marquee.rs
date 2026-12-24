@@ -55,7 +55,7 @@ struct Band {
 
 /// Bounds and scroll offset of whatever is showing the entries.
 fn viewport(app: &FmApp) -> (Bounds<Pixels>, Point<Pixels>) {
-    let state = match app.view_mode {
+    let state = match app.shown_view() {
         ViewMode::List => app.tab().scroll.0.borrow(),
         ViewMode::Grid => app.files.grid_scroll.0.borrow(),
     };
@@ -141,7 +141,7 @@ fn on_up(app: &mut FmApp, cx: &mut Context<FmApp>) {
 /// Scroll while the pointer is above or below the viewport.
 fn edge_scroll(app: &FmApp) {
     let Some(band) = &app.files.marquee.band else { return };
-    let state = match app.view_mode {
+    let state = match app.shown_view() {
         ViewMode::List => app.tab().scroll.0.borrow(),
         ViewMode::Grid => app.files.grid_scroll.0.borrow(),
     };
@@ -169,7 +169,7 @@ fn hits(app: &FmApp, band: &Band) -> Vec<usize> {
     if count == 0 {
         return Vec::new();
     }
-    match app.view_mode {
+    match app.shown_view() {
         ViewMode::List => {
             let first = (y0.max(0.) / theme::ROW_H).floor() as usize;
             let last = (y1.max(0.) / theme::ROW_H).floor() as usize;

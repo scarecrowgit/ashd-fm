@@ -150,6 +150,11 @@ struct Frame {
     tags: HashMap<PathBuf, Vec<SharedString>>,
     /// The tab shows a tag view: rows also show where each item lives.
     tag_view: bool,
+    /// header: the rows are results of a search inside this folder; they show the folder they
+    /// are in, from here, and how old they are.
+    search_root: Option<PathBuf>,
+    /// header: what is filtered by or searched for, lower case. Underlined in the names.
+    needle: String,
 }
 
 impl Frame {
@@ -165,6 +170,11 @@ impl Frame {
             renaming: app.files.rename.as_ref().map(|r| r.path.clone()),
             tags: crate::sidebar::tag_map(app),
             tag_view: app.in_tag_view(),
+            search_root: tab.has_results().then(|| tab.path.clone()),
+            needle: match &tab.search {
+                Some(search) => search.answered().unwrap_or_default().to_lowercase(),
+                None => tab.filter.to_lowercase(),
+            },
         }
     }
 }
@@ -338,7 +348,7 @@ fn drag_handle(el: Stateful<Div>, entry: &Entry, look: &Look, f: &Frame, cx: &mu
 
 /// Make any element outside the file area a drop target for dragged files: dropping moves
 /// (ctrl: copies, alt: links) them into `path`; hovering 600 ms springs the folder open.
-/// Used by the toolbar crumbs (drop into the parent or any ancestor) and sidebar places.
+/// Used by the folder above in the header and by sidebar places.
 pub fn as_drop_target(app: &FmApp, el: Stateful<Div>, path: PathBuf, cx: &mut Context<FmApp>) -> Stateful<Div> {
     let t = theme(cx).clone();
     let is_target = app.files.drop.target.as_deref() == Some(path.as_path());
@@ -398,9 +408,21 @@ fn list_header(app: &FmApp, cx: &mut Context<FmApp>) -> Div {
         .child(right(COL_CHANGED).child(sort_label(app, "changed", SortKey::Modified, cx)))
 }
 
-/// The name, or `name → target` for symlinks with the arrow and target subtle.
-fn name_text(entry: &Entry, t: &Theme) -> AnyElement {
+/// header: the folder a result is in, from the folder that was searched (`docs/drafts`).
+/// Nothing for what is in that folder itself.
+fn folder_in(root: &std::path::Path, entry: &Entry) -> Option<String> {
+    let folder = entry.path.parent()?.strip_prefix(root).ok()?;
+    (!folder.as_os_str().is_empty()).then(|| folder.display().to_string())
+}
+
+/// The name, or `name → target` for symlinks with the arrow and target subtle. The part that
+/// matches `needle` is underlined.
+fn name_text(entry: &Entry, needle: &str, t: &Theme) -> AnyElement {
     let name = entry.name.clone();
+    let line = gpui::UnderlineStyle { color: Some(t.fg_strong), thickness: px(1.), wavy: false };
+    let hit = crate::toolbar::find_ignore_case(&name, needle).map(|(start, end)| {
+        (start..end, HighlightStyle { color: Some(t.fg_strong), underline: Some(line), ..Default::default() })
+    });
     match &entry.symlink_target {
         Some(target) if entry.is_symlink => {
             let text = format!("{name} → {}", target.display());
@@ -409,8 +431,9 @@ fn name_text(entry: &Entry, t: &Theme) -> AnyElement {
                 font_weight: Some(FontWeight::NORMAL),
                 ..Default::default()
             };
-            StyledText::new(text.clone()).with_highlights([(name.len()..text.len(), subtle)]).into_any_element()
+            StyledText::new(text.clone()).with_highlights(hit.into_iter().chain([(name.len()..text.len(), subtle)])).into_any_element()
         }
+        _ if hit.is_some() => StyledText::new(name).with_highlights(hit).into_any_element(),
         _ => name.into_any_element(),
     }
 }
@@ -444,12 +467,19 @@ fn list_row(app: &FmApp, row: usize, entry: &Entry, f: &Frame, cx: &mut Context<
                     f,
                     cx,
                 )
-                .child(name_text(entry, t)),
+                .child(name_text(entry, &f.needle, t)),
             )
             .when(f.tag_view, |d| d.child(ui::small(parent_label(entry), cx).min_w_0().flex_shrink().truncate()))
+            .when_some(f.search_root.as_ref().and_then(|root| folder_in(root, entry)), |d, folder| {
+                d.child(ui::small(folder, cx).min_w_0().flex_shrink().truncate())
+            })
     };
     let name_cell = name_cell.when_some(tag_dots(f, entry), |d, dots| d.child(dots.ml(px(10.))));
     let git = app.git.status_for(&entry.path);
+    let changed = match f.search_root {
+        Some(_) => crate::toolbar::age(entry.modified),
+        None => fs_model::format_changed(entry.modified),
+    };
 
     let el = div()
         .id(("row", row))
@@ -497,7 +527,7 @@ fn list_row(app: &FmApp, row: usize, entry: &Entry, f: &Frame, cx: &mut Context<
                 .flex_none()
                 .flex()
                 .justify_end()
-                .child(ui::small(fs_model::format_changed(entry.modified), cx).flex_none().whitespace_nowrap()),
+                .child(ui::small(changed, cx).flex_none().whitespace_nowrap()),
         )
         .when(ticked, |d| d.child(ui::tick(cx)))
         .when(look.renaming, |d| d.children(rename::row_note(app, PAD_L + COL_ICON + COL_GAP, cx)))
@@ -680,8 +710,8 @@ fn selection_bar(app: &FmApp, cx: &mut Context<FmApp>) -> AnyElement {
         )
         .child(ui::small(size, cx).flex_1().min_w_0().truncate())
         .child(act("selection-copy", "Copy", |_, window, cx| window.dispatch_action(Box::new(actions::Copy), cx), cx))
-        // Packs next to the files: in a tag view they can come from different folders.
-        .when(overlays::can_compress(app) && !app.in_tag_view(), |d| {
+        // Packs next to the files: in a tag view or a search they can come from different folders.
+        .when(overlays::can_compress(app) && !app.lists_many_folders(), |d| {
             let compress = |this: &mut FmApp, _: &mut Window, cx: &mut Context<FmApp>| {
                 overlays::compress(this, this.tab().targets(), cx)
             };
@@ -739,19 +769,21 @@ pub fn render(app: &mut FmApp, window: &mut Window, cx: &mut Context<FmApp>) -> 
     let body = match &tab.load {
         LoadState::Error(_) => Body::Error,
         LoadState::Loading if tab.entries.is_empty() => Body::Loading,
-        _ if !tab.visible.is_empty() => match app.view_mode {
+        _ if !tab.visible.is_empty() => match app.shown_view() {
             ViewMode::List => Body::List,
             ViewMode::Grid => Body::Grid,
         },
         _ if !tab.filter.is_empty() && !tab.entries.is_empty() => Body::NoMatches,
+        _ if tab.has_results() => Body::NoMatches,
         _ => Body::Empty,
     };
     if !matches!(body, Body::Grid) {
         app.files.grid_seen = None;
     }
     let show_header = matches!(body, Body::List);
-    // A tag view has no folder to create in, paste into or drop onto.
-    let browsable = !matches!(body, Body::Error | Body::Loading) && !app.in_tag_view();
+    // A tag view has no folder to create in, paste into or drop onto; among the results of a
+    // search it would not be clear which one is meant.
+    let browsable = !matches!(body, Body::Error | Body::Loading) && !app.lists_many_folders();
     // Not under a rubber band: the bar would push the rows away from it.
     let show_selection_bar =
         !app.tab().selected.is_empty() && matches!(body, Body::List | Body::Grid) && !marquee::is_active(app);

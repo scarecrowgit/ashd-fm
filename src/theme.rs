@@ -5,7 +5,8 @@ use gpui::{App, Global, Hsla, Pixels, SharedString, px, rgb};
 
 // ── layout constants ──────────────────────────────────────────────────────────
 pub const TABS_H: f32 = 32.;
-pub const TOOLBAR_H: f32 = 48.;
+/// The least height of the header; with a title it is 88.
+pub const TOOLBAR_H: f32 = 84.;
 pub const LIST_HEADER_H: f32 = 26.;
 pub const ROW_H: f32 = 36.;
 pub const FOOTER_H: f32 = 36.;

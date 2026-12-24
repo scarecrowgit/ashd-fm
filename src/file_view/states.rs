@@ -154,6 +154,17 @@ pub fn empty(app: &FmApp, cx: &mut Context<FmApp>) -> AnyElement {
 
 /// Ready, entries exist but the filter matches none of them.
 pub fn no_matches(app: &FmApp, cx: &mut Context<FmApp>) -> AnyElement {
+    // header: a search inside folders found nothing.
+    if let Some(search) = app.tab().search.as_ref() {
+        let title = format!("No file matches {}", search.answered().unwrap_or_default());
+        let body = if search.gave_up() {
+            "There are too many folders in here to look into all of them. Search inside a smaller one."
+        } else {
+            "Not in this folder, and not in the folders inside it."
+        };
+        let clear = act("state-clear-search", "Clear", ButtonKind::Primary, |this, _, cx| this.end_search(cx), cx);
+        return block(title, body, vec![clear], cx);
+    }
     let title = format!("No file matches {}", app.tab().filter);
     let clear = |kind, cx: &mut Context<FmApp>| {
         let go = |this: &mut FmApp, _: &mut Window, cx: &mut Context<FmApp>| {

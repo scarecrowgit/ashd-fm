@@ -1,10 +1,11 @@
-//! Sort / hidden menu behind the sliders button (SPEC §4.2, menu style §7).
+//! Sort / hidden menu behind the sliders button. Choosing the active key again turns the order
+//! over.
 
 use std::time::Duration;
 
 use gpui::{
-    Animation, AnimationExt, AnyElement, Context, FocusHandle, FontWeight, KeyDownEvent, MouseButton, Window,
-    deferred, div, prelude::*, px,
+    Animation, AnimationExt, AnyElement, Context, FocusHandle, KeyDownEvent, MouseButton, Window, anchored, deferred, div,
+    point, prelude::*, px, relative,
 };
 
 use crate::{
@@ -13,33 +14,30 @@ use crate::{
     icons::{Icon, icon},
     text_input,
     theme::{self, theme},
-    ui::{icon_button, label},
+    ui::icon_toggle,
 };
 
-const MENU_W: f32 = 250.;
-/// Below the 30px button, lined up with the other toolbar popups.
-const MENU_TOP: f32 = 35.;
+const MENU_W: f32 = 220.;
+/// The menu begins this far above the header's lower edge: 6px below the button.
+const MENU_UP: f32 = 10.;
+/// How far the menu rises while it appears.
+const MENU_RISE: f32 = 8.;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Item {
     Key(SortKey),
-    Ascending(bool),
     FoldersFirst,
     ShowHidden,
 }
 
-/// Menu rows in order; `None` is a separator.
-const ROWS: [Option<Item>; 10] = [
-    Some(Item::Key(SortKey::Name)),
-    Some(Item::Key(SortKey::Size)),
-    Some(Item::Key(SortKey::Modified)),
-    Some(Item::Key(SortKey::Type)),
-    None,
-    Some(Item::Ascending(true)),
-    Some(Item::Ascending(false)),
-    None,
-    Some(Item::FoldersFirst),
-    Some(Item::ShowHidden),
+/// Menu rows in order.
+const ROWS: [Item; 6] = [
+    Item::Key(SortKey::Name),
+    Item::Key(SortKey::Size),
+    Item::Key(SortKey::Modified),
+    Item::Key(SortKey::Type),
+    Item::FoldersFirst,
+    Item::ShowHidden,
 ];
 
 impl Item {
@@ -47,16 +45,14 @@ impl Item {
         match self {
             Item::Key(SortKey::Name) => "Name",
             Item::Key(SortKey::Size) => "Size",
-            Item::Key(SortKey::Modified) => "Modified",
-            Item::Key(SortKey::Type) => "Type",
-            Item::Ascending(true) => "Ascending",
-            Item::Ascending(false) => "Descending",
+            Item::Key(SortKey::Modified) => "Changed",
+            Item::Key(SortKey::Type) => "Kind",
             Item::FoldersFirst => "Folders first",
-            Item::ShowHidden => "Show hidden",
+            Item::ShowHidden => "Show hidden files",
         }
     }
 
-    /// Key shown at the right of the row.
+    /// The letter that picks the row while the menu is open.
     fn shortcut(self) -> Option<&'static str> {
         match self {
             Item::Key(SortKey::Name) => Some("n"),
@@ -64,14 +60,13 @@ impl Item {
             Item::Key(SortKey::Modified) => Some("m"),
             Item::Key(SortKey::Type) => Some("t"),
             Item::ShowHidden => Some("."),
-            _ => None,
+            Item::FoldersFirst => None,
         }
     }
 
     fn is_on(self, app: &FmApp) -> bool {
         match self {
             Item::Key(key) => app.sort.key == key,
-            Item::Ascending(ascending) => app.sort.ascending == ascending,
             Item::FoldersFirst => app.sort.folders_first,
             Item::ShowHidden => app.show_hidden,
         }
@@ -80,8 +75,7 @@ impl Item {
     fn activate(self, app: &mut FmApp, cx: &mut Context<FmApp>) {
         let sort = app.sort;
         match self {
-            Item::Key(key) => app.set_sort(SortSpec { key, ..sort }, cx),
-            Item::Ascending(ascending) => app.set_sort(SortSpec { ascending, ..sort }, cx),
+            Item::Key(key) => app.sort_by(key, cx),
             Item::FoldersFirst => app.set_sort(SortSpec { folders_first: !sort.folders_first, ..sort }, cx),
             Item::ShowHidden => app.set_show_hidden(!app.show_hidden, cx),
         }
@@ -96,20 +90,18 @@ pub(super) struct SortMenuState {
     highlight: Option<usize>,
     /// Animation key: bumped on every open.
     epoch: usize,
-    /// The mouse press that just closed the menu; the sliders button must not reopen it.
-    /// Cleared on the next render.
-    pub(super) dismissed_by_mouse: bool,
 }
 
 impl SortMenuState {
     pub(super) fn new(focus: FocusHandle) -> Self {
-        SortMenuState { open: false, focus, highlight: None, epoch: 0, dismissed_by_mouse: false }
+        SortMenuState { open: false, focus, highlight: None, epoch: 0 }
     }
 }
 
 // ── behaviour ────────────────────────────────────────────────────────────────
 
-pub(super) fn toggle(app: &mut FmApp, window: &mut Window, cx: &mut Context<FmApp>) {
+/// `by_key`: the active key is lit, ready for the arrows.
+pub(super) fn toggle(app: &mut FmApp, by_key: bool, window: &mut Window, cx: &mut Context<FmApp>) {
     if app.toolbar.sort.open {
         close(app, cx);
         app.focus_list(window);
@@ -117,7 +109,7 @@ pub(super) fn toggle(app: &mut FmApp, window: &mut Window, cx: &mut Context<FmAp
         let key = app.sort.key;
         let st = &mut app.toolbar.sort;
         st.open = true;
-        st.highlight = ROWS.iter().position(|row| *row == Some(Item::Key(key)));
+        st.highlight = ROWS.iter().position(|row| by_key && *row == Item::Key(key));
         st.epoch += 1;
         st.focus.focus(window);
         cx.notify();
@@ -135,25 +127,26 @@ pub(super) fn close(app: &mut FmApp, cx: &mut Context<FmApp>) {
 fn move_highlight(app: &mut FmApp, delta: isize, cx: &mut Context<FmApp>) {
     let st = &mut app.toolbar.sort;
     let n = ROWS.len() as isize;
-    let mut ix = match st.highlight {
-        Some(ix) => ix as isize,
-        None if delta > 0 => -1,
-        None => n,
-    };
-    // Step over separators, wrapping around.
-    loop {
-        ix = (ix + delta).rem_euclid(n);
-        if ROWS[ix as usize].is_some() {
-            break;
-        }
-    }
-    st.highlight = Some(ix as usize);
+    st.highlight = Some(match st.highlight {
+        Some(ix) => (ix as isize + delta).rem_euclid(n) as usize,
+        None if delta > 0 => 0,
+        None => ROWS.len() - 1,
+    });
     cx.notify();
 }
 
 fn activate_highlighted(app: &mut FmApp, cx: &mut Context<FmApp>) {
-    if let Some(item) = app.toolbar.sort.highlight.and_then(|ix| ROWS[ix]) {
-        item.activate(app, cx);
+    if let Some(ix) = app.toolbar.sort.highlight {
+        ROWS[ix].activate(app, cx);
+    }
+}
+
+/// A click or `enter`: a key is the answer and closes the menu, a switch leaves it open.
+fn pick(app: &mut FmApp, item: Item, window: &mut Window, cx: &mut Context<FmApp>) {
+    item.activate(app, cx);
+    if matches!(item, Item::Key(_)) {
+        close(app, cx);
+        app.focus_list(window);
     }
 }
 
@@ -169,7 +162,7 @@ fn on_key_down(app: &mut FmApp, event: &KeyDownEvent, window: &mut Window, cx: &
         "space" => activate_highlighted(app, cx),
         _ => {
             // A row's own letter picks it and closes the menu, so `s m` reads as one chord.
-            let Some(item) = ROWS.iter().flatten().copied().find(|item| item.shortcut() == Some(key)) else {
+            let Some(item) = ROWS.iter().copied().find(|item| item.shortcut() == Some(key)) else {
                 return;
             };
             item.activate(app, cx);
@@ -182,41 +175,33 @@ fn on_key_down(app: &mut FmApp, event: &KeyDownEvent, window: &mut Window, cx: &
 
 // ── rendering ────────────────────────────────────────────────────────────────
 
-pub(super) fn render(app: &mut FmApp, _window: &mut Window, cx: &mut Context<FmApp>) -> AnyElement {
-    let t = theme(cx).clone();
-    let open = app.toolbar.sort.open;
-
-    let button = icon_button("sort-button", Icon::Sliders, cx).when(open, |d| d.bg(t.surface_2)).on_mouse_down(
-        MouseButton::Left,
-        cx.listener(|app, _, window, cx| {
-            // Keep the root from taking the focus the menu is about to get.
-            window.prevent_default();
-            if std::mem::take(&mut app.toolbar.sort.dismissed_by_mouse) {
-                return;
-            }
-            toggle(app, window, cx);
-        }),
-    );
-
-    div()
-        .relative()
-        .flex_none()
-        .child(button)
-        .when(open, |d| d.child(deferred(menu(app, cx))))
+pub(super) fn button(app: &FmApp, cx: &mut Context<FmApp>) -> AnyElement {
+    icon_toggle("sort-button", Icon::Sliders, app.toolbar.sort.open, cx)
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|app, _, window, cx| {
+                // Keep the root from taking the focus the menu is about to get.
+                window.prevent_default();
+                toggle(app, false, window, cx);
+            }),
+        )
         .into_any_element()
 }
 
-fn menu(app: &FmApp, cx: &mut Context<FmApp>) -> AnyElement {
-    let t = theme(cx).clone();
+/// The open menu, as a child of the header.
+pub(super) fn menu(app: &FmApp, window: &Window, cx: &mut Context<FmApp>) -> Option<AnyElement> {
     let st = &app.toolbar.sort;
-
-    let mut panel = div()
+    if !st.open {
+        return None;
+    }
+    let t = theme(cx).clone();
+    let panel = div()
         .id("sort-menu")
         .absolute()
-        .top(px(MENU_TOP))
-        .right_0()
+        .top(relative(1.))
+        .right(px(super::PAD_RIGHT))
         .w(px(MENU_W))
-        .p(px(4.))
+        .p(px(6.))
         .flex()
         .flex_col()
         .bg(t.surface)
@@ -231,74 +216,61 @@ fn menu(app: &FmApp, cx: &mut Context<FmApp>) -> AnyElement {
         .key_context("TextInput")
         .on_action(cx.listener(|app, _: &text_input::Up, _, cx| move_highlight(app, -1, cx)))
         .on_action(cx.listener(|app, _: &text_input::Down, _, cx| move_highlight(app, 1, cx)))
-        .on_action(cx.listener(|app, _: &text_input::Submit, _, cx| activate_highlighted(app, cx)))
+        .on_action(cx.listener(|app, _: &text_input::Submit, window, cx| {
+            if let Some(ix) = app.toolbar.sort.highlight {
+                pick(app, ROWS[ix], window, cx);
+            }
+        }))
         .on_action(cx.listener(|app, _: &text_input::Escape, window, cx| {
             close(app, cx);
             app.focus_list(window);
         }))
         .on_key_down(cx.listener(on_key_down))
-        .on_mouse_down_out(cx.listener(|app, _, window, cx| {
-            if app.toolbar.sort.open {
-                app.toolbar.sort.dismissed_by_mouse = true;
-                close(app, cx);
-                app.focus_list(window);
-            }
-        }))
-        .child(div().px(px(10.)).pt(px(6.)).pb(px(4.)).child(label("sort by", cx)));
-
-    for (ix, row) in ROWS.iter().enumerate() {
-        let Some(item) = *row else {
-            panel = panel.child(div().h(px(1.)).flex_none().my(px(4.)).bg(t.line));
-            continue;
-        };
-        let hover_bg = t.surface_2;
-        panel = panel.child(
+        .children(ROWS.iter().enumerate().map(|(ix, item)| {
+            let item = *item;
+            let (hover_bg, strong) = (t.line, t.fg_strong);
             div()
                 .id(("sort-item", ix))
-                .h(px(30.))
+                .min_h(px(32.))
                 .flex_none()
                 .px(px(10.))
+                .py(px(4.))
                 .flex()
                 .items_center()
-                .gap(px(10.))
+                .gap(px(12.))
                 .rounded(t.radius_row)
-                .font_family(t.font_sans.clone())
-                .text_size(px(12.5))
-                .font_weight(FontWeight::MEDIUM)
+                .text_size(px(theme::TEXT_SMALL))
+                .line_height(px(19.))
                 .text_color(t.fg)
                 .cursor_pointer()
-                .when(st.highlight == Some(ix), |d| d.bg(t.surface_2))
-                .hover(move |s| s.bg(hover_bg))
-                .child(
-                    div()
-                        .size(px(14.))
-                        .flex_none()
-                        .when(item.is_on(app), |d| d.child(icon(Icon::Check, 14.).text_color(t.accent))),
-                )
+                .when(st.highlight == Some(ix), |d| d.bg(hover_bg).text_color(strong))
+                .hover(move |s| s.bg(hover_bg).text_color(strong))
                 .child(div().flex_1().min_w_0().truncate().child(item.title()))
-                .when_some(item.shortcut(), |d, key| {
-                    d.child(
-                        div()
-                            .flex_none()
-                            .font_family(t.font_mono.clone())
-                            .text_size(px(10.5))
-                            .font_weight(FontWeight::NORMAL)
-                            .text_color(t.fg_muted)
-                            .child(key),
-                    )
+                .when(item.is_on(app), |d| {
+                    let color = if st.highlight == Some(ix) { strong } else { t.fg_muted };
+                    d.child(icon(Icon::Check, 16.).text_color(color))
                 })
-                .on_click(cx.listener(move |app, _, _, cx| {
-                    app.toolbar.sort.highlight = Some(ix);
-                    item.activate(app, cx);
-                })),
-        );
-    }
+                .on_click(cx.listener(move |app, _, window, cx| pick(app, item, window, cx)))
+        }));
 
-    panel
-        .with_animation(
+    // A press beside the menu closes it and does nothing else.
+    let dismiss = cx.listener(|app, _, window: &mut Window, cx| {
+        window.prevent_default();
+        cx.stop_propagation();
+        close(app, cx);
+        app.focus_list(window);
+    });
+    let size = window.viewport_size();
+    let backdrop = anchored().position(point(px(0.), px(0.))).child(
+        div().id("sort-backdrop").w(size.width).h(size.height).occlude().on_any_mouse_down(dismiss),
+    );
+
+    Some(
+        deferred(div().absolute().inset_0().child(backdrop).child(panel.with_animation(
             ("sort-menu", st.epoch),
             Animation::new(Duration::from_millis(theme::DUR_FAST)).with_easing(theme::ease_standard),
-            |el, delta| el.opacity(delta).top(px(MENU_TOP - 4. + 4. * delta)),
-        )
-        .into_any_element()
+            |el, delta| el.opacity(delta).mt(px(-MENU_UP + MENU_RISE * (1. - delta))),
+        )))
+        .into_any_element(),
+    )
 }
