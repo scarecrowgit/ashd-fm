@@ -31,7 +31,7 @@ use smallvec::SmallVec;
 use stacksafe::{StackSafe, stacksafe};
 use std::{
     any::{Any, TypeId},
-    cell::RefCell,
+    cell::{Cell, RefCell},
     cmp::Ordering,
     fmt::Debug,
     marker::PhantomData,
@@ -1612,11 +1612,26 @@ impl Interactivity {
                     );
                 }
 
-                let style = self.compute_style_internal(None, element_state.as_mut(), window, cx);
+                let mut style =
+                    self.compute_style_internal(None, element_state.as_mut(), window, cx);
+                // ashd-fm patch: text takes its colour here, before it is known what the pointer is
+                // on, so the colour of a hover style never reached it. Go by the last frame.
+                if let Some(element_state) = element_state.as_ref()
+                    && element_state.text_hovered.get()
+                    && !cx.has_active_drag()
+                    && let Some(color) = self.hover_text_color()
+                {
+                    style.text.color = Some(color);
+                }
                 let layout_id = f(style, window, cx);
                 (layout_id, element_state)
             },
         )
+    }
+
+    /// ashd-fm patch: see `request_layout`.
+    fn hover_text_color(&self) -> Option<crate::Hsla> {
+        self.hover_style.as_ref()?.text.as_ref()?.color
     }
 
     /// Commit the bounds of this element according to this interactivity state's configured styles.
@@ -1795,6 +1810,16 @@ impl Interactivity {
                     element_state.map(|element_state| element_state.unwrap_or_default());
 
                 let style = self.compute_style_internal(hitbox, element_state.as_mut(), window, cx);
+
+                // ashd-fm patch: see `request_layout`.
+                if self.hover_text_color().is_some()
+                    && let Some(element_state) = element_state.as_ref()
+                {
+                    let hovered = self.hovered == Some(true);
+                    if element_state.text_hovered.replace(hovered) != hovered {
+                        window.on_next_frame(|window, _| window.refresh());
+                    }
+                }
 
                 #[cfg(any(feature = "test-support", test))]
                 if let Some(debug_selector) = &self.debug_selector {
@@ -2569,6 +2594,8 @@ pub struct InteractiveElementState {
     pub(crate) focus_handle: Option<FocusHandle>,
     pub(crate) clicked_state: Option<Rc<RefCell<ElementClickedState>>>,
     pub(crate) hover_state: Option<Rc<RefCell<bool>>>,
+    /// ashd-fm patch: the pointer was on the element when it was painted last.
+    pub(crate) text_hovered: Rc<Cell<bool>>,
     pub(crate) pending_mouse_down: Option<Rc<RefCell<Option<MouseDownEvent>>>>,
     pub(crate) scroll_offset: Option<Rc<RefCell<Point<Pixels>>>>,
     pub(crate) active_tooltip: Option<Rc<RefCell<Option<ActiveTooltip>>>>,
