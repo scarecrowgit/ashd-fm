@@ -719,8 +719,7 @@ fn selection_bar(app: &FmApp, cx: &mut Context<FmApp>) -> AnyElement {
         )
         .child(ui::small(size, cx).flex_1().min_w_0().truncate())
         .child(act("selection-copy", "Copy", |_, window, cx| window.dispatch_action(Box::new(actions::Copy), cx), cx))
-        // Packs next to the files: in a tag view or a search they can come from different folders.
-        .when(overlays::can_compress(app) && !app.lists_many_folders(), |d| {
+        .when(overlays::can_compress(app), |d| {
             let compress = |this: &mut FmApp, _: &mut Window, cx: &mut Context<FmApp>| {
                 overlays::compress(this, this.tab().targets(), cx)
             };
