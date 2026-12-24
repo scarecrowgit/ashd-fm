@@ -1,20 +1,21 @@
-//! File-chooser mode: `fm --pick --out FILE [--multiple|--directory|--save] [path]`.
+//! File-chooser mode: `ashd-fm --pick --out FILE [--multiple|--directory|--save] [--title TEXT] [path]`.
 //!
 //! fm runs as a modal picker for other applications (through
 //! xdg-desktop-portal-termfilechooser, see packaging/). The chosen absolute paths are
 //! written to `--out`, one per line; an empty file / no file means "cancelled".
-//! The footer is replaced by a bar with the mode, the file-name field (save) and
-//! Cancel / accept buttons. `↵` on a file accepts it, `ctrl+↵` accepts in every mode.
+//! The footer is replaced by a bar: what is asked for, a field with the file name (it can be
+//! edited when saving), Cancel and the accept button. `↵` on a file accepts it, `ctrl+↵` accepts in every mode.
 
 use std::path::PathBuf;
 
-use gpui::{AnyElement, Context, Entity, Focusable, FontWeight, SharedString, Subscription, Window, div, prelude::*, px};
+use gpui::{AnyElement, Context, Entity, Focusable, SharedString, Subscription, Window, div, prelude::*, px};
 
 use crate::{
     app::FmApp,
+    fs_model::display_path,
     text_input::{TextInput, TextInputEvent},
     theme::theme,
-    ui::{ButtonKind, button_small, keycap, label},
+    ui::{ButtonKind, button, field},
 };
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -36,11 +37,14 @@ pub struct PickRequest {
     pub out: PathBuf,
     /// Suggested file name for `Save`.
     pub name: Option<String>,
+    /// What the application calls its dialog.
+    pub title: Option<String>,
 }
 
 pub struct PickerState {
     pub kind: PickKind,
     out: PathBuf,
+    title: Option<SharedString>,
     name_input: Entity<TextInput>,
     /// Save: the name exists and the user was warned; the next accept replaces.
     confirm_replace: Option<PathBuf>,
@@ -51,7 +55,7 @@ pub struct PickerState {
 impl PickerState {
     pub fn new(request: PickRequest, window: &mut Window, cx: &mut Context<FmApp>) -> Self {
         let name_input = cx.new(|cx| {
-            let mut input = TextInput::new("file name", cx);
+            let mut input = TextInput::new("File name", cx);
             if let Some(name) = &request.name {
                 input.set_text(name.clone(), cx);
                 let stem = name.rfind('.').filter(|ix| *ix > 0).unwrap_or(name.len());
@@ -75,6 +79,7 @@ impl PickerState {
         PickerState {
             kind: request.kind,
             out: request.out,
+            title: request.title.map(SharedString::from),
             name_input,
             confirm_replace: None,
             needs_focus: request.kind == PickKind::Save,
@@ -82,13 +87,17 @@ impl PickerState {
         }
     }
 
-    pub fn title(&self) -> &'static str {
-        match self.kind {
+    pub fn title(&self) -> SharedString {
+        if let Some(title) = &self.title {
+            return title.clone();
+        }
+        let title = match self.kind {
             PickKind::File => "Open file",
             PickKind::Files => "Open files",
             PickKind::Directory => "Select folder",
             PickKind::Save => "Save file",
-        }
+        };
+        title.into()
     }
 }
 
@@ -180,7 +189,16 @@ fn finish(app: &mut FmApp, paths: Vec<PathBuf>, cx: &mut Context<FmApp>) {
 }
 
 /// Height of the bar.
-pub const BAR_H: f32 = 48.;
+pub const BAR_H: f32 = 72.;
+
+/// Names of the files (not folders) that would be handed over now.
+fn chosen_files(app: &FmApp) -> Vec<SharedString> {
+    let tab = app.tab();
+    if tab.selected.is_empty() || app.picker.as_ref().is_some_and(|p| p.kind == PickKind::File) {
+        return tab.cursor_entry().filter(|e| !e.is_dir).map(|e| e.name.clone()).into_iter().collect();
+    }
+    tab.visible_entries().filter(|e| !e.is_dir && tab.is_selected(&e.path)).map(|e| e.name.clone()).collect()
+}
 
 /// The bar that replaces the footer while picking.
 pub fn render(app: &mut FmApp, window: &mut Window, cx: &mut Context<FmApp>) -> AnyElement {
@@ -191,80 +209,64 @@ pub fn render(app: &mut FmApp, window: &mut Window, cx: &mut Context<FmApp>) -> 
     }
     let picker = app.picker.as_ref().unwrap();
     let kind = picker.kind;
-    let tab = app.tab();
+    let replacing = picker.confirm_replace.is_some();
 
-    let (action, enabled): (&str, bool) = match kind {
-        PickKind::File => ("Open", app.cursor_entry().is_some_and(|e| !e.is_dir)),
-        PickKind::Files => ("Open", !tab.selected.is_empty() || app.cursor_entry().is_some_and(|e| !e.is_dir)),
-        PickKind::Directory => ("Select this folder", true),
-        PickKind::Save if picker.confirm_replace.is_some() => ("Replace", true),
-        PickKind::Save => ("Save", !picker.name_input.read(cx).text().trim().is_empty()),
+    // What the field shows; `None`: the user types it.
+    let (shown, nothing): (Option<String>, &str) = match kind {
+        PickKind::File => (Some(chosen_files(app).join(", ")), "No file under the cursor"),
+        PickKind::Files => (Some(chosen_files(app).join(", ")), "No files chosen"),
+        PickKind::Directory => (Some(app.real_cwd().map(display_path).unwrap_or_default()), "Open a folder first"),
+        PickKind::Save => (None, ""),
     };
-    let detail: SharedString = match kind {
-        PickKind::File => app.cursor_entry().filter(|e| !e.is_dir).map(|e| e.name.clone()).unwrap_or_default(),
-        PickKind::Files if !tab.selected.is_empty() => format!("{} selected", tab.selected.len()).into(),
-        PickKind::Files => app.cursor_entry().filter(|e| !e.is_dir).map(|e| e.name.clone()).unwrap_or_default(),
-        PickKind::Directory => crate::fs_model::display_path(app.cwd()).into(),
-        PickKind::Save => SharedString::default(),
+    let enabled = match &shown {
+        Some(text) => !text.is_empty(),
+        None => app.real_cwd().is_some() && !picker.name_input.read(cx).text().trim().is_empty(),
+    };
+    let action = match kind {
+        PickKind::File | PickKind::Files => "Open",
+        PickKind::Directory => "Select this folder",
+        PickKind::Save if replacing => "Replace",
+        PickKind::Save => "Save",
+    };
+    let lead = if replacing { "Already there, replace it?".into() } else { picker.title() };
+
+    let name = field(picker.name_input.read(cx).is_focused(window), cx).flex_1();
+    let name = match shown {
+        None => name.child(picker.name_input.clone()),
+        Some(text) if text.is_empty() => {
+            name.child(div().min_w_0().truncate().text_color(t.fg_subtle).child(nothing.to_string()))
+        }
+        Some(text) => name.child(div().min_w_0().truncate().child(text)),
     };
 
-    let mut bar = div()
+    div()
         .h(px(BAR_H))
         .flex_none()
         .flex()
         .items_center()
-        .gap(px(12.))
-        .px(px(14.))
+        .gap(px(10.))
+        .pl(px(24.))
+        .pr(px(20.))
         .border_t_1()
         .border_color(t.frame)
         .bg(t.surface)
-        .child(div().text_size(px(13.)).font_weight(FontWeight::MEDIUM).flex_none().child(picker.title()));
-
-    if kind == PickKind::Save {
-        let focused = picker.name_input.read(cx).is_focused(window);
-        let warn = picker.confirm_replace.is_some();
-        bar = bar.child(
+        .child(
             div()
-                .flex_1()
-                .min_w_0()
-                .h(px(30.))
-                .px(px(10.))
-                .flex()
-                .items_center()
-                .bg(t.bg)
-                .border_1()
-                .border_color(if warn { t.err } else if focused { t.accent } else { t.line })
-                .rounded(t.radius_control)
-                .font_family(t.font_mono.clone())
-                .text_size(px(12.))
-                .child(picker.name_input.clone()),
-        );
-        if warn {
-            bar = bar.child(label("exists · ↵ replace", cx).text_color(t.err));
-        }
-    } else {
-        bar = bar.child(
-            div()
-                .flex_1()
-                .min_w_0()
+                .max_w(px(320.))
                 .truncate()
-                .font_family(t.font_mono.clone())
-                .text_size(px(12.))
-                .text_color(t.fg_muted)
-                .child(detail),
-        );
-    }
-
-    bar.child(
-        button_small("picker-cancel", "Cancel", ButtonKind::Ghost, cx)
-            .child(keycap("esc", cx))
-            .on_click(cx.listener(|this, _, _, cx| cancel(this, cx))),
-    )
-    .child(
-        button_small("picker-accept", action, ButtonKind::Primary, cx)
-            .when(!enabled, |b| b.opacity(0.4))
-            .on_click(cx.listener(|this, _, _, cx| accept(this, cx))),
-    )
-    .child(keycap("ctrl ↵", cx))
-    .into_any_element()
+                .flex_none()
+                .text_color(if replacing { t.fg_strong } else { t.fg_muted })
+                .child(lead),
+        )
+        .child(name)
+        .child(
+            button("picker-cancel", "Cancel", ButtonKind::Secondary, cx)
+                .on_click(cx.listener(|this, _, _, cx| cancel(this, cx))),
+        )
+        .child(
+            button("picker-accept", action, ButtonKind::Primary, cx)
+                .when(!enabled, |b| b.opacity(0.4))
+                .on_click(cx.listener(|this, _, _, cx| accept(this, cx))),
+        )
+        .into_any_element()
 }

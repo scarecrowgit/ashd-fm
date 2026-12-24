@@ -8,22 +8,22 @@ use std::{
 };
 
 use gpui::{
-    AnyElement, App, Context, Div, ElementId, Entity, Focusable, FontWeight, MouseButton, ObjectFit, SharedString,
-    Window, div, img, prelude::*, px,
+    AnyElement, App, Context, Div, Entity, Focusable, MouseButton, ObjectFit, SharedString, Stateful, Window, div,
+    img, prelude::*, px,
 };
 
 use super::{
-    ConflictKeepBoth, ConflictRename, ConflictReplace, ConflictSkip, DialogAccept, Layer, dialog_box,
-    dialog_button, fade_in, modal_layer, refocus,
+    ConflictKeepBoth, ConflictRename, ConflictReplace, ConflictSkip, ConflictToggleAll, DialogAccept, Layer, card,
+    modal_layer, present, refocus, truncate_middle,
 };
 use crate::{
     app::FmApp,
-    fs_model::{FileType, display_path, format_mtime, format_perms, format_size},
-    icons::{Icon, icon},
+    fs_model::{self, FileType, display_path, format_count, format_mtime, format_perms, format_size},
+    icons::icon,
     ops::{self, ConflictInfo, FileInfo, Job, Resolution, TransferKind},
     text_input::{TextInput, TextInputEvent},
-    theme::theme,
-    ui::{ButtonKind, label},
+    theme::{self, theme},
+    ui::{ButtonKind, button, button_small, field, label, link, small, title},
 };
 
 // ── conflict ─────────────────────────────────────────────────────────────────
@@ -75,14 +75,32 @@ fn stop_rename(app: &mut FmApp, window: &mut Window, cx: &mut Context<FmApp>) {
     cx.notify();
 }
 
+/// The name in the field can be given to a file.
+fn rename_is_valid(app: &FmApp, cx: &App) -> bool {
+    let name = app.overlays.rename_input.read(cx).text().trim();
+    !name.is_empty() && !name.contains('/') && name != "." && name != ".."
+}
+
 fn submit_rename(app: &mut FmApp, window: &mut Window, cx: &mut Context<FmApp>) {
-    let name = app.overlays.rename_input.read(cx).text().trim().to_string();
-    if !name.is_empty() && !name.contains('/') && name != "." && name != ".." {
+    if rename_is_valid(app, cx) {
+        let name = app.overlays.rename_input.read(cx).text().trim().to_string();
         reply(app, Resolution::Rename(name), window, cx);
     }
 }
 
-/// Events of the "Rename…" field.
+fn toggle_all(app: &mut FmApp, cx: &mut Context<FmApp>) {
+    if current_conflict(app).is_some_and(|(_, c)| c.remaining > 0) {
+        app.overlays.conflict.apply_all = !app.overlays.conflict.apply_all;
+        cx.notify();
+    }
+}
+
+/// "Stop copying": what is copied already stays, the rest is left alone.
+fn stop_job(app: &mut FmApp, window: &mut Window, cx: &mut Context<FmApp>) {
+    super::cancel(app, window, cx);
+}
+
+/// Events of the field behind "Rename".
 pub(super) fn on_rename_input_event(
     app: &mut FmApp,
     _input: &Entity<TextInput>,
@@ -96,175 +114,178 @@ pub(super) fn on_rename_input_event(
     match event {
         TextInputEvent::Submit => submit_rename(app, window, cx),
         TextInputEvent::Cancel => stop_rename(app, window, cx),
+        TextInputEvent::Changed => cx.notify(),
         _ => {}
     }
 }
 
-fn conflict_card(title: &str, info: &FileInfo, newer: bool, cx: &App) -> Div {
+/// One side of the question. The older of the two is dimmed.
+fn conflict_side(heading: &'static str, info: &FileInfo, older: bool, cx: &App) -> Div {
     let t = theme(cx);
-    let heading = if newer { format!("{title} · newer") } else { title.to_string() };
-    let thumbnail = if info.dims.is_some() {
-        img(info.path.clone()).size_full().object_fit(ObjectFit::Contain).into_any_element()
+    let picture = if info.dims.is_some() {
+        img(info.path.clone()).size_full().object_fit(ObjectFit::Cover).rounded(t.radius_row).into_any_element()
     } else {
-        icon(FileType::from_name(&info.name, info.is_dir).icon(), 26.).text_color(t.fg_muted).into_any_element()
-    };
-    let row = |key: &'static str, value: String| {
         div()
+            .size_full()
             .flex()
-            .gap(px(4.))
-            .child(div().w(px(70.)).flex_none().text_color(t.fg_muted).child(key))
-            .child(div().flex_1().min_w_0().truncate().child(value))
+            .items_center()
+            .justify_center()
+            .bg(t.bg)
+            .border_1()
+            .border_color(t.line)
+            .rounded(t.radius_row)
+            .child(icon(FileType::from_name(&info.name, info.is_dir).icon(), 24.).text_color(t.fg_muted))
+            .into_any_element()
     };
-    let size = if info.is_dir { "folder".to_string() } else { format_size(info.size) };
+    let size = if info.is_dir { "Folder".to_string() } else { format_size(info.size) };
+    let mut facts = format!("{size}, {}", format_mtime(info.modified));
+    if let Some((w, h)) = info.dims {
+        facts += &format!(", {w}×{h}");
+    }
     div()
         .flex_1()
         .min_w_0()
-        .flex()
-        .flex_col()
-        .gap(px(10.))
-        .p(px(14.))
-        .border_1()
-        .border_color(if newer { t.accent } else { t.line })
-        .child(label(heading, cx).text_color(if newer { t.accent } else { t.fg_muted }))
+        .child(small(heading, cx))
+        .child(div().h(px(72.)).my(px(8.)).when(older, |d| d.opacity(0.45)).child(picture))
         .child(
             div()
-                .h(px(96.))
-                .w_full()
-                .flex()
-                .flex_none()
-                .items_center()
-                .justify_center()
-                .overflow_hidden()
-                .bg(t.bg)
-                .child(thumbnail),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(4.))
+                .truncate()
                 .font_family(t.font_mono.clone())
-                .text_size(px(11.5))
-                .child(row("size", size))
-                .child(row("modified", format_mtime(info.modified)))
-                .children(info.dims.map(|(w, h)| row("dims", format!("{w}×{h}")))),
+                .text_size(px(12.))
+                .line_height(px(16.))
+                .child(facts),
         )
 }
 
-pub(super) fn render_conflict(app: &FmApp, _window: &mut Window, cx: &mut Context<FmApp>) -> Option<AnyElement> {
+/// A box that is ticked or not, 14×14 in a 32 px high row.
+fn check(id: &'static str, text: String, on: bool, cx: &App) -> Stateful<Div> {
+    let t = theme(cx);
+    let mark = div().size(px(14.)).flex_none().rounded(px(4.));
+    div()
+        .id(id)
+        .h(px(32.))
+        .flex()
+        .items_center()
+        .gap(px(9.))
+        .text_size(px(theme::TEXT_SMALL))
+        .line_height(px(19.))
+        .text_color(if on { t.fg_strong } else { t.fg_muted })
+        .cursor_pointer()
+        .child(if on {
+            mark.border_4().border_color(t.accent).bg(t.surface)
+        } else {
+            mark.border_1().border_color(t.line_strong)
+        })
+        .child(text)
+}
+
+pub(super) fn render_conflict(app: &FmApp, window: &mut Window, cx: &mut Context<FmApp>) -> Option<AnyElement> {
     let (job, conflict) = current_conflict(app)?;
     let t = theme(cx).clone();
     let ui = &app.overlays.conflict;
-    let verb = match job.kind {
-        TransferKind::Copy => "Copying",
-        TransferKind::Move => "Moving",
-        TransferKind::Link => "Linking",
+    let (doing, stop) = match job.kind {
+        TransferKind::Copy => ("copying", "Stop copying"),
+        TransferKind::Move => ("moving", "Stop moving"),
+        TransferKind::Link => ("linking", "Stop linking"),
     };
-    let subtitle = format!(
-        // Count first: the path can be long and the line is clipped at the dialog edge.
-        "conflict {} of {} · {verb} to {}",
+    let caption = format!(
+        "Conflict {} of {}, {doing} to {}",
         conflict.index,
         conflict.index + conflict.remaining,
-        display_path(&job.to)
+        fs_model::short_name(&job.to)
     );
-    // The newer side gets the accent.
-    let incoming_newer = match (conflict.src.modified, conflict.dst.modified) {
+    let ours_newer = match (conflict.src.modified, conflict.dst.modified) {
         (Some(a), Some(b)) if a != b => Some(a > b),
         _ => None,
     };
-
-    let title: AnyElement = if ui.renaming {
-        div()
-            .h(px(32.))
-            .px(px(10.))
-            .flex()
-            .items_center()
-            .bg(t.bg)
-            .border_1()
-            .border_color(t.accent)
-            .rounded(t.radius_control)
-            .font_family(t.font_mono.clone())
-            .text_size(px(12.))
-            .child(app.overlays.rename_input.clone())
-            .into_any_element()
-    } else {
-        div()
-            .truncate()
-            .text_size(px(15.))
-            .font_weight(FontWeight::MEDIUM)
-            .child(format!("{} already exists", conflict.dst.name))
-            .into_any_element()
+    let ours = match ours_newer {
+        Some(true) => "Yours, newer",
+        Some(false) => "Yours, older",
+        None => "Yours",
     };
 
-    let mut dialog = dialog_box(560., cx)
-        .child(div().flex().flex_col().gap(px(4.)).child(title).child(label(subtitle, cx).truncate()))
+    let mut content = div()
+        .p(px(24.))
+        .flex()
+        .flex_col()
+        .child(label(caption, cx).truncate())
+        .child(title(format!("{} is already there", conflict.dst.name), cx).mt(px(10.)).truncate())
         .child(
             div()
                 .flex()
-                .gap(px(12.))
-                .child(conflict_card("in folder", &conflict.dst, incoming_newer == Some(false), cx))
-                .child(conflict_card("incoming", &conflict.src, incoming_newer == Some(true), cx)),
+                .gap(px(24.))
+                .my(px(20.))
+                .child(conflict_side(ours, &conflict.src, ours_newer == Some(false), cx))
+                .child(conflict_side("In the folder", &conflict.dst, ours_newer == Some(true), cx)),
         );
 
-    if conflict.remaining > 0 && !ui.renaming {
-        let on = ui.apply_all;
-        dialog = dialog.child(
+    if ui.renaming {
+        let valid = rename_is_valid(app, cx);
+        let focused = app.overlays.rename_input.read(cx).is_focused(window);
+        content = content
+            .child(field(focused, cx).child(app.overlays.rename_input.clone()))
+            .when(!valid, |d| d.child(small("A name is needed, without a slash in it.", cx).mt(px(8.)).text_color(t.fg)))
+            .child(
+                div()
+                    .flex()
+                    .gap(px(8.))
+                    .mt(px(18.))
+                    .child(
+                        button("conflict-rename-ok", "Rename", ButtonKind::Primary, cx)
+                            .when(!valid, |b| b.opacity(0.4))
+                            .on_click(cx.listener(|app, _, window, cx| submit_rename(app, window, cx))),
+                    )
+                    .child(
+                        button("conflict-rename-back", "Back", ButtonKind::Secondary, cx)
+                            .on_click(cx.listener(|app, _, window, cx| stop_rename(app, window, cx))),
+                    ),
+            );
+    } else {
+        if conflict.remaining > 0 {
+            let text = match conflict.remaining {
+                1 => "Do the same for the other one".to_string(),
+                n => format!("Do the same for the other {n}"),
+            };
+            content = content.child(
+                div().flex().child(
+                    check("conflict-apply-all", text, ui.apply_all, cx)
+                        .on_click(cx.listener(|app, _, _, cx| toggle_all(app, cx))),
+                ),
+            );
+        }
+        // A folder is not replaced by a folder: what is inside goes into it.
+        let merge = conflict.src.is_dir && conflict.dst.is_dir;
+        let answer = |id: &'static str, text: &'static str, kind: ButtonKind, resolution: Resolution, cx: &mut Context<FmApp>| {
+            button(id, text, kind, cx)
+                .on_click(cx.listener(move |app, _, window, cx| reply(app, resolution.clone(), window, cx)))
+        };
+        content = content.child(
             div()
-                .id("conflict-apply-all")
                 .flex()
                 .items_center()
                 .gap(px(8.))
-                .text_size(px(12.5))
-                .cursor_pointer()
+                .mt(px(18.))
+                .child(answer(
+                    "conflict-replace",
+                    if merge { "Merge" } else { "Replace" },
+                    ButtonKind::Primary,
+                    Resolution::Replace,
+                    cx,
+                ))
+                .child(answer("conflict-keep", "Keep both", ButtonKind::Secondary, Resolution::KeepBoth, cx))
+                .child(answer("conflict-skip", "Skip", ButtonKind::Secondary, Resolution::Skip, cx))
                 .child(
-                    div()
-                        .size(px(14.))
-                        .flex()
-                        .flex_none()
-                        .items_center()
-                        .justify_center()
-                        .border_1()
-                        .border_color(if on { t.accent } else { t.fg_muted })
-                        .when(on, |d| d.bg(t.accent).child(icon(Icon::Check, 10.).text_color(t.on_accent))),
+                    button("conflict-rename", "Rename", ButtonKind::Secondary, cx)
+                        .on_click(cx.listener(|app, _, window, cx| start_rename(app, window, cx))),
                 )
-                .child(format!("Apply to all ({} more)", conflict.remaining))
-                .on_click(cx.listener(|app, _, _, cx| {
-                    app.overlays.conflict.apply_all = !app.overlays.conflict.apply_all;
-                    cx.notify();
-                })),
+                .child(div().flex_1())
+                .child(
+                    link("conflict-stop", stop, cx)
+                        .flex_none()
+                        .on_click(cx.listener(|app, _, window, cx| stop_job(app, window, cx))),
+                ),
         );
     }
-
-    let buttons = div().flex().justify_end().gap(px(8.));
-    dialog = dialog.child(if ui.renaming {
-        buttons
-            .child(
-                dialog_button("conflict-rename-cancel", "Cancel", ButtonKind::Ghost, cx)
-                    .on_click(cx.listener(|app, _, window, cx| stop_rename(app, window, cx))),
-            )
-            .child(
-                dialog_button("conflict-rename-ok", "Rename", ButtonKind::Primary, cx)
-                    .on_click(cx.listener(|app, _, window, cx| submit_rename(app, window, cx))),
-            )
-    } else {
-        buttons
-            .child(
-                dialog_button("conflict-skip", "Skip", ButtonKind::Ghost, cx)
-                    .on_click(cx.listener(|app, _, window, cx| reply(app, Resolution::Skip, window, cx))),
-            )
-            .child(
-                dialog_button("conflict-keep", "Keep both", ButtonKind::Secondary, cx)
-                    .on_click(cx.listener(|app, _, window, cx| reply(app, Resolution::KeepBoth, window, cx))),
-            )
-            .child(
-                dialog_button("conflict-rename", "Rename…", ButtonKind::Secondary, cx)
-                    .on_click(cx.listener(|app, _, window, cx| start_rename(app, window, cx))),
-            )
-            .child(
-                dialog_button("conflict-replace", "Replace", ButtonKind::Primary, cx)
-                    .on_click(cx.listener(|app, _, window, cx| reply(app, Resolution::Replace, window, cx))),
-            )
-    });
 
     // While the name is being edited the letter keys belong to the text field.
     let context = if ui.renaming { "FmConflictRename" } else { "FmConflict" };
@@ -273,8 +294,8 @@ pub(super) fn render_conflict(app: &FmApp, _window: &mut Window, cx: &mut Contex
         .on_action(cx.listener(|app, _: &ConflictKeepBoth, window, cx| reply(app, Resolution::KeepBoth, window, cx)))
         .on_action(cx.listener(|app, _: &ConflictRename, window, cx| start_rename(app, window, cx)))
         .on_action(cx.listener(|app, _: &ConflictReplace, window, cx| reply(app, Resolution::Replace, window, cx)))
-        .child(dialog);
-    Some(fade_in(layer, ("conflict", job.id)))
+        .on_action(cx.listener(|app, _: &ConflictToggleAll, _, cx| toggle_all(app, cx)));
+    Some(present(layer, card(560., content, cx), ("conflict", job.id)))
 }
 
 // ── permanent delete ─────────────────────────────────────────────────────────
@@ -293,56 +314,62 @@ fn close_confirm(app: &mut FmApp, window: &mut Window, cx: &mut Context<FmApp>) 
     cx.notify();
 }
 
-/// Key name inside a dialog button.
-fn button_key(text: &'static str, cx: &App) -> Div {
-    div().font_family(theme(cx).font_mono.clone()).text_size(px(10.5)).opacity(0.7).child(text)
+/// `a, b and c`, or the first three `and 4 more`.
+fn list_names(names: &[String]) -> String {
+    const SHOWN: usize = 3;
+    match names {
+        [] => String::new(),
+        [one] => one.clone(),
+        [first @ .., last] if names.len() <= SHOWN => format!("{} and {last}", first.join(", ")),
+        _ => format!("{} and {} more", names[..SHOWN].join(", "), names.len() - SHOWN),
+    }
 }
 
 pub(super) fn render_confirm(app: &FmApp, cx: &mut Context<FmApp>) -> Option<AnyElement> {
     let paths = app.overlays.confirm.as_ref()?;
     let t = theme(cx).clone();
-    const SHOWN: usize = 5;
+    let one = paths.len() == 1;
+    let trash = fs_model::trash_dir();
+    let warning = if paths.iter().all(|p| p.starts_with(&trash)) {
+        "This cannot be undone."
+    } else if one {
+        "It skips the trash. This cannot be undone."
+    } else {
+        "They skip the trash. This cannot be undone."
+    };
+    let names: Vec<String> = paths.iter().map(|p| truncate_middle(&ops::name_of(p), 44)).collect();
 
-    let mut names = div().flex().flex_col().gap(px(2.)).font_family(t.font_mono.clone()).text_size(px(12.));
-    for path in paths.iter().take(SHOWN) {
-        names = names.child(div().truncate().child(ops::name_of(path)));
-    }
-    if paths.len() > SHOWN {
-        names = names.child(div().text_color(t.fg_muted).child(format!("and {} more", paths.len() - SHOWN)));
-    }
-
-    let dialog = dialog_box(440., cx)
+    let content = div()
+        .p(px(24.))
+        .child(title(format!("Delete {} for good?", ops::plural(paths.len() as u64, "item")), cx))
+        .child(div().mt(px(8.)).mb(px(14.)).text_color(t.fg_muted).child(warning))
         .child(
             div()
-                .text_size(px(15.))
-                .font_weight(FontWeight::MEDIUM)
-                .child(format!("Delete {} permanently?", ops::plural(paths.len() as u64, "item"))),
+                .font_family(t.font_mono.clone())
+                .text_size(px(13.))
+                .line_height(px(20.))
+                .text_color(t.fg_muted)
+                .child(list_names(&names)),
         )
-        .child(names)
-        .child(div().text_size(px(12.5)).text_color(t.err).child("This cannot be undone."))
         .child(
             div()
                 .flex()
-                .justify_end()
                 .gap(px(8.))
+                .mt(px(22.))
                 .child(
-                    dialog_button("confirm-cancel", "Cancel", ButtonKind::Ghost, cx)
-                        .child(button_key("esc", cx))
-                        .on_click(cx.listener(|app, _, window, cx| close_confirm(app, window, cx))),
+                    button("confirm-delete", "Delete", ButtonKind::Primary, cx)
+                        .on_click(cx.listener(|app, _, window, cx| accept_delete(app, window, cx))),
                 )
                 .child(
-                    dialog_button("confirm-delete", "Delete", ButtonKind::Primary, cx)
-                        .bg(t.err)
-                        .child(button_key("↵", cx))
-                        .on_click(cx.listener(|app, _, window, cx| accept_delete(app, window, cx))),
+                    button("confirm-cancel", if one { "Keep it" } else { "Keep them" }, ButtonKind::Secondary, cx)
+                        .on_click(cx.listener(|app, _, window, cx| close_confirm(app, window, cx))),
                 ),
         );
 
     let layer = modal_layer(app, Layer::Confirm, "FmDialog", true, cx)
         .on_action(cx.listener(|app, _: &DialogAccept, window, cx| accept_delete(app, window, cx)))
-        .on_mouse_down(MouseButton::Left, cx.listener(|app, _, window, cx| close_confirm(app, window, cx)))
-        .child(dialog);
-    Some(fade_in(layer, ("confirm", app.overlays.seq)))
+        .on_mouse_down(MouseButton::Left, cx.listener(|app, _, window, cx| close_confirm(app, window, cx)));
+    Some(present(layer, card(440., content, cx), ("confirm", app.overlays.seq)))
 }
 
 // ── properties ───────────────────────────────────────────────────────────────
@@ -363,25 +390,83 @@ fn lookup_id(file: &str, id: u32) -> Option<String> {
     })
 }
 
+/// `Nix source`, `PNG picture`, `Archive`: what a file is, in words.
+fn kind_words(name: &str, is_dir: bool) -> String {
+    let ext = name.rsplit_once('.').filter(|(stem, _)| !stem.is_empty()).map(|(_, e)| e.to_lowercase()).unwrap_or_default();
+    let source = |language: &str| format!("{language} source");
+    match FileType::from_name(name, is_dir) {
+        FileType::Folder => "Folder".into(),
+        FileType::Markdown => "Markdown".into(),
+        FileType::Text => "Text".into(),
+        FileType::Archive => "Archive".into(),
+        FileType::Pdf => "PDF document".into(),
+        FileType::Image => format!("{} picture", ext.to_uppercase()),
+        FileType::Audio => format!("{} sound", ext.to_uppercase()),
+        FileType::Video => format!("{} video", ext.to_uppercase()),
+        FileType::Binary => "File".into(),
+        FileType::Code => match ext.as_str() {
+            "nix" => source("Nix"),
+            "rs" => source("Rust"),
+            "py" => source("Python"),
+            "js" | "jsx" => source("JavaScript"),
+            "ts" | "tsx" => source("TypeScript"),
+            "c" | "h" => source("C"),
+            "cpp" | "hpp" => source("C++"),
+            "go" => source("Go"),
+            "java" => source("Java"),
+            "kt" => source("Kotlin"),
+            "lua" => source("Lua"),
+            "rb" => source("Ruby"),
+            "swift" => source("Swift"),
+            "zig" => source("Zig"),
+            "hs" => source("Haskell"),
+            "sh" | "bash" | "zsh" | "fish" => "Shell script".into(),
+            "lock" => "Lock file".into(),
+            "html" | "css" | "scss" | "xml" | "json" | "yaml" | "yml" | "toml" | "sql" | "kdl" => {
+                if ext == "yml" { "YAML".into() } else { ext.to_uppercase() }
+            }
+            _ => "Source code".into(),
+        },
+    }
+}
+
+/// `6.8K, 6 961 bytes`; the bytes alone when there are few.
+fn size_words(bytes: u64) -> String {
+    let exact = match bytes {
+        1 => "1 byte".to_string(),
+        n => format!("{} bytes", format_count(n as usize)),
+    };
+    if bytes < 1024 { exact } else { format!("{}, {exact}", format_size(bytes)) }
+}
+
+/// `Fri 13 Nov, 13:02`, with the year when it is another one.
+fn changed_words(at: Option<std::time::SystemTime>) -> String {
+    use chrono::{DateTime, Datelike, Local};
+    let Some(at) = at else { return "Unknown".into() };
+    let at: DateTime<Local> = at.into();
+    let same_year = at.year() == Local::now().year();
+    at.format(if same_year { "%a %-d %b, %H:%M" } else { "%a %-d %b %Y, %H:%M" }).to_string()
+}
+
 /// Everything the sheet shows (blocking: folder sizes are summed recursively).
 fn read_properties(path: &Path) -> Vec<(&'static str, SharedString)> {
+    let folder = path.parent().map(display_path).unwrap_or_default();
     let Ok(meta) = fs::symlink_metadata(path) else {
-        return vec![("type", "missing".into())];
+        return vec![("Kind", "No longer there".into()), ("Folder", folder.into())];
     };
     let name = ops::name_of(path);
     let is_dir = meta.is_dir();
-    let mut kind = FileType::from_name(&name, is_dir).label().to_string();
-    if meta.file_type().is_symlink() {
-        kind = match fs::read_link(path) {
-            Ok(target) => format!("symlink → {}", target.display()),
-            Err(_) => "symlink".to_string(),
-        };
-    }
+    let kind = if meta.file_type().is_symlink() {
+        fs::read_link(path).map_or("Link".to_string(), |target| format!("Link to {}", target.display()))
+    } else {
+        kind_words(&name, is_dir)
+    };
     let size = if is_dir {
         let (bytes, files) = ops::tree_size(path, None);
-        format!("{} · {}", format_size(bytes), ops::plural(files, "file"))
+        let files = if files == 1 { "1 file".to_string() } else { format!("{} files", format_count(files as usize)) };
+        format!("{} in {files}", format_size(bytes))
     } else {
-        format!("{} · {} bytes", format_size(meta.len()), meta.len())
+        size_words(meta.len())
     };
     let owner = format!(
         "{}:{}",
@@ -389,25 +474,26 @@ fn read_properties(path: &Path) -> Vec<(&'static str, SharedString)> {
         lookup_id("/etc/group", meta.gid()).unwrap_or_else(|| meta.gid().to_string())
     );
     vec![
-        ("type", kind.into()),
-        ("size", size.into()),
-        ("location", path.parent().map(display_path).unwrap_or_default().into()),
-        ("modified", format_mtime(meta.modified().ok()).into()),
-        ("permissions", format!("{} · {:o}", format_perms(meta.mode()), meta.mode() & 0o7777).into()),
-        ("owner", owner.into()),
+        ("Kind", kind.into()),
+        ("Size", size.into()),
+        ("Folder", folder.into()),
+        ("Changed", changed_words(meta.modified().ok()).into()),
+        ("Owner", owner.into()),
+        ("Access", format!("{}, {:o}", format_perms(meta.mode()), meta.mode() & 0o7777).into()),
     ]
 }
 
 pub(super) fn open_properties(app: &mut FmApp, path: PathBuf, window: &mut Window, cx: &mut Context<FmApp>) {
     // What the listing already knows is shown at once; the rest arrives from the background.
     let known = app.tab().entries.iter().find(|e| e.path == path);
+    let wait = || SharedString::from("…");
     let rows = vec![
-        ("type", known.map(|e| e.file_type.label()).unwrap_or("…").into()),
-        ("size", "…".into()),
-        ("location", path.parent().map(display_path).unwrap_or_default().into()),
-        ("modified", known.map(|e| format_mtime(e.modified)).unwrap_or_else(|| "…".into()).into()),
-        ("permissions", known.map(|e| format_perms(e.mode)).unwrap_or_else(|| "…".into()).into()),
-        ("owner", "…".into()),
+        ("Kind", known.map_or_else(wait, |e| kind_words(&e.name, e.is_dir).into())),
+        ("Size", wait()),
+        ("Folder", path.parent().map(display_path).unwrap_or_default().into()),
+        ("Changed", known.map_or_else(wait, |e| changed_words(e.modified).into())),
+        ("Owner", wait()),
+        ("Access", wait()),
     ];
     app.overlays.properties = Some(Properties { name: ops::name_of(&path).into(), path: path.clone(), rows });
     app.overlays.next_seq();
@@ -441,39 +527,100 @@ pub(super) fn render_properties(app: &FmApp, cx: &mut Context<FmApp>) -> Option<
     let properties = app.overlays.properties.as_ref()?;
     let t = theme(cx).clone();
 
-    let mut rows = div().flex().flex_col().gap(px(6.));
-    for (key, value) in &properties.rows {
-        rows = rows.child(
+    let facts = properties.rows.iter().map(|(key, value)| {
+        div()
+            .h(px(28.))
+            .flex()
+            .items_center()
+            .gap(px(12.))
+            .child(small(*key, cx).w(px(96.)).flex_none())
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .font_family(t.font_mono.clone())
+                    .text_size(px(13.))
+                    .child(value.clone()),
+            )
+    });
+
+    let on = crate::sidebar::tags_for(app, &properties.path);
+    let (pressed, hovered) = (t.line, t.surface_2);
+    let tags = crate::sidebar::TAG_NAMES.iter().enumerate().map(|(ix, name)| {
+        let is_on = on.iter().any(|tag| tag.as_ref() == *name);
+        let tip: SharedString = fs_model::tag_label(name).to_string().into();
+        div()
+            .id(("properties-tag", ix))
+            .size(px(30.))
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .rounded(t.radius_row)
+            .cursor_pointer()
+            .map(|d| if is_on { d.bg(pressed) } else { d.hover(move |s| s.bg(hovered)) })
+            .child(div().size(px(9.)).rounded_full().bg(t.spectrum[ix % t.spectrum.len()]))
+            .tooltip(move |_, cx| cx.new(|_| crate::ui::TextTip(tip.clone())).into())
+            .on_click(cx.listener(move |app, _, _, cx| {
+                let Some(path) = app.overlays.properties.as_ref().map(|p| p.path.clone()) else { return };
+                if is_on {
+                    crate::sidebar::remove_tag(app, &path, name, cx);
+                } else {
+                    crate::sidebar::add_tag(app, &path, name, cx);
+                }
+                cx.notify();
+            }))
+    });
+
+    let content = div()
+        .p(px(24.))
+        .child(title(properties.name.clone(), cx).truncate())
+        .child(div().mt(px(14.)).mb(px(16.)).children(facts))
+        .child(
             div()
                 .flex()
                 .items_center()
-                .gap(px(12.))
-                .child(label(*key, cx).w(px(96.)))
+                .gap(px(6.))
+                .pt(px(14.))
+                .border_t_1()
+                .border_color(t.line)
+                .child(small("Tags", cx).mr(px(8.)))
+                .children(tags)
+                .child(div().flex_1())
                 .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .font_family(t.font_mono.clone())
-                        .text_size(px(12.))
-                        .child(value.clone()),
+                    button_small("properties-close", "Close", ButtonKind::Secondary, cx)
+                        .on_click(cx.listener(|app, _, window, cx| close_properties(app, window, cx))),
                 ),
-        );
-    }
-
-    let dialog = dialog_box(440., cx)
-        .child(div().truncate().text_size(px(15.)).font_weight(FontWeight::MEDIUM).child(properties.name.clone()))
-        .child(rows)
-        .child(
-            div().flex().justify_end().child(
-                dialog_button("properties-close", "Close", ButtonKind::Secondary, cx)
-                    .on_click(cx.listener(|app, _, window, cx| close_properties(app, window, cx))),
-            ),
         );
 
     let layer = modal_layer(app, Layer::Properties, "FmDialog", true, cx)
         .on_action(cx.listener(|app, _: &DialogAccept, window, cx| close_properties(app, window, cx)))
-        .on_mouse_down(MouseButton::Left, cx.listener(|app, _, window, cx| close_properties(app, window, cx)))
-        .child(dialog);
-    Some(fade_in(layer, ElementId::Name(format!("properties-{}", app.overlays.seq).into())))
+        .on_mouse_down(MouseButton::Left, cx.listener(|app, _, window, cx| close_properties(app, window, cx)));
+    Some(present(layer, card(440., content, cx), ("properties", app.overlays.seq)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_in_one_line() {
+        let names = |n: usize| (0..n).map(|i| format!("f{i}")).collect::<Vec<_>>();
+        assert_eq!(list_names(&names(1)), "f0");
+        assert_eq!(list_names(&names(2)), "f0 and f1");
+        assert_eq!(list_names(&names(3)), "f0, f1 and f2");
+        assert_eq!(list_names(&names(4)), "f0, f1, f2 and 1 more");
+    }
+
+    #[test]
+    fn words_for_files() {
+        assert_eq!(kind_words("flake.nix", false), "Nix source");
+        assert_eq!(kind_words("palette.png", false), "PNG picture");
+        assert_eq!(kind_words("config.yml", false), "YAML");
+        assert_eq!(kind_words("docs", true), "Folder");
+        assert_eq!(size_words(6_961), "6.8K, 6 961 bytes");
+        assert_eq!(size_words(912), "912 bytes");
+        assert_eq!(size_words(1), "1 byte");
+    }
 }
