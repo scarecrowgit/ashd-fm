@@ -57,6 +57,8 @@ actions!(
         OpenTerminal,
         TogglePin,
         Quit,
+        // space.rs
+        WhereSpace,
     ]
 );
 

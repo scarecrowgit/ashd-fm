@@ -28,6 +28,7 @@ use crate::{
     preview::{self, PreviewState},
     quicklook::{self, QuickLookState},
     sidebar::{self, SidebarState},
+    space::{self, SpaceState},
     theme::{self, Theme, theme},
     toolbar::{self, ToolbarState},
 };
@@ -205,6 +206,8 @@ pub struct FmApp {
     pub git: GitState,
     /// `Some` while running as a file chooser for another application.
     pub picker: Option<PickerState>,
+    /// "Where did the space go?" (space.rs).
+    pub space: SpaceState,
 }
 
 impl Focusable for FmApp {
@@ -237,6 +240,7 @@ impl FmApp {
             ops: OpsState::new(window, cx),
             git: GitState::default(),
             picker: pick.map(|request| PickerState::new(request, window, cx)),
+            space: SpaceState::default(),
         };
         this.tab_mut().pending_cursor = cursor_on;
         this.load_active(cx);
@@ -764,6 +768,7 @@ impl FmApp {
     fn act_cancel(&mut self, _: &Cancel, window: &mut Window, cx: &mut Context<Self>) {
         // Innermost thing first.
         if overlays::cancel(self, window, cx)
+            || space::cancel(self, window, cx)
             || quicklook::cancel(self, window, cx)
             || toolbar::cancel(self, window, cx)
             || file_view::cancel(self, window, cx)
@@ -839,7 +844,10 @@ impl Render for FmApp {
                     .child(toolbar::render(self, window, cx))
                     .child(file_view::render(self, window, cx)),
             )
-            .when_some(columns.pane, |d, width| d.child(preview::render(self, width, cx)));
+            .when_some(columns.pane, |d, width| d.child(preview::render(self, width, cx)))
+            // space.rs: covers everything but the footer.
+            .relative()
+            .children(space::render(self, window, cx));
 
         div()
             .id("fm-root")
@@ -945,6 +953,8 @@ impl Render for FmApp {
             .on_action(cx.listener(ops::act_new_file))
             .on_action(cx.listener(ops::act_new_folder))
             .on_action(cx.listener(overlays::act_key_hints))
+            // space.rs
+            .on_action(cx.listener(space::act_open))
             // layout
             .child(body)
             .child(if self.picker.is_some() { picker::render(self, window, cx) } else { chrome::footer(self, window, cx) })

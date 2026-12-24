@@ -44,6 +44,7 @@ window. Each region is a module exposing:
 | `file_view.rs` | list §4.3, grid §4.4, states §6, rename, selection bar, drag & drop | file-view agent |
 | `preview_content.rs` `preview.rs` | preview data + pane §4.5 | preview agent |
 | `quicklook.rs` | Quick Look §5 | quicklook agent |
+| `space.rs` `space/scan.rs` | "Where did the space go?": what takes the room inside a folder; `space::link` / `space::open`. Takes the keyboard while open | space agent |
 | `ops.rs` `overlays.rs` | operations, menus, dialogs, toasts, key hints §6–7 | ops agent |
 
 ### Rules for parallel work
@@ -105,7 +106,7 @@ window. Each region is a module exposing:
 All bindings are in `actions.rs`. Letter keys are bound in the context `Fm && !TextInput`, so
 they are dead while a `TextInput` has focus; when your text field/overlay closes call
 `app.focus_list(window)`. `esc` runs `FmApp::act_cancel`, which asks each module's
-`cancel()` (overlays → quicklook → toolbar → file_view) and stops at the first `true`.
+`cancel()` (overlays → space → quicklook → toolbar → file_view) and stops at the first `true`.
 The keys sheet (`KEYS` in overlays.rs) lists every one of them: a new binding goes there too, or
 a test fails. Overlay-specific keys (e.g. `s k r ↵` in the conflict dialog): add your own key context to the
 overlay element + bindings scoped to it, or use `.on_key_down`.
