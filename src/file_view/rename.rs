@@ -1,7 +1,7 @@
 //! Inline rename (SPEC §6): the name cell of the cursor row / tile becomes a text field with
 //! the stem pre-selected and the extension protected.
 
-use std::{fs, path::PathBuf};
+use std::{fs, io, path::PathBuf};
 
 use gpui::{AnyElement, Context, Div, Entity, Focusable, Window, deferred, div, prelude::*, px};
 
@@ -20,10 +20,52 @@ pub struct RenameState {
     needs_focus: bool,
 }
 
+#[derive(Debug, PartialEq, Eq)]
 enum Problem {
     /// A file with this name exists; a second `enter` replaces it.
     Exists(String),
+    /// Something with this name exists that cannot be replaced: a folder, or a file in the way
+    /// of a folder.
+    Taken { name: String, folder: bool },
     Failed(String),
+}
+
+impl Problem {
+    /// `name` is taken: may it be replaced? Only a file by a file.
+    fn taken(name: String, renaming_folder: bool, by_folder: bool) -> Self {
+        if renaming_folder || by_folder {
+            Problem::Taken { name, folder: by_folder }
+        } else {
+            Problem::Exists(name)
+        }
+    }
+
+    fn text(&self) -> String {
+        match self {
+            Problem::Exists(name) => {
+                format!("{name} is already here. Enter again replaces it, Esc keeps the old name.")
+            }
+            Problem::Taken { name, folder } => {
+                let what = if *folder { "folder" } else { "file" };
+                format!("A {what} named {name} is already here. Type another name, Esc keeps the old one.")
+            }
+            Problem::Failed(reason) => format!("{reason}. Esc keeps the old name."),
+        }
+    }
+}
+
+/// Why a rename failed, in plain words.
+fn reason(err: &io::Error) -> &'static str {
+    match err.kind() {
+        io::ErrorKind::PermissionDenied => "You may not change names in this folder",
+        io::ErrorKind::NotFound => "It is not here any more",
+        io::ErrorKind::InvalidFilename => "This name is too long",
+        io::ErrorKind::InvalidInput => "This name cannot be used",
+        io::ErrorKind::ReadOnlyFilesystem => "This drive can only be read",
+        io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded => "There is no room left on the drive",
+        io::ErrorKind::ResourceBusy => "It is in use",
+        _ => "It could not be renamed",
+    }
 }
 
 /// Put `path` into rename mode. Returns false if it is not in the active tab.
@@ -153,10 +195,15 @@ fn commit(app: &mut FmApp, window: &mut Window, cx: &mut Context<FmApp>) {
         state.problem = Some(Problem::Failed("This cannot be renamed".into()));
         return;
     };
-    let confirmed = matches!(&state.problem, Some(Problem::Exists(name)) if *name == new_name);
-    if !confirmed && fs::symlink_metadata(&dest).is_ok() {
-        state.problem = Some(Problem::Exists(new_name));
-        return;
+    // Looked at again after the confirmation: it may be another thing by now.
+    if let Ok(there) = fs::symlink_metadata(&dest) {
+        let is_folder = fs::symlink_metadata(&state.path).is_ok_and(|meta| meta.is_dir());
+        let problem = Problem::taken(new_name, is_folder, there.is_dir());
+        let confirmed = matches!(problem, Problem::Exists(_)) && state.problem.as_ref() == Some(&problem);
+        if !confirmed {
+            state.problem = Some(problem);
+            return;
+        }
     }
     match fs::rename(&state.path, &dest) {
         Ok(()) => {
@@ -172,7 +219,7 @@ fn commit(app: &mut FmApp, window: &mut Window, cx: &mut Context<FmApp>) {
             }
             app.focus_list(window);
         }
-        Err(err) => state.problem = Some(Problem::Failed(err.to_string())),
+        Err(err) => state.problem = Some(Problem::Failed(reason(&err).into())),
     }
 }
 
@@ -195,10 +242,7 @@ pub fn field(app: &FmApp, cx: &Context<FmApp>) -> Div {
 }
 
 fn problem_text(app: &FmApp) -> Option<String> {
-    Some(match app.files.rename.as_ref()?.problem.as_ref()? {
-        Problem::Exists(name) => format!("{name} is already here. Enter again replaces it, Esc keeps the old name."),
-        Problem::Failed(reason) => format!("{reason}. Esc keeps the old name."),
-    })
+    Some(app.files.rename.as_ref()?.problem.as_ref()?.text())
 }
 
 /// What is wrong with the name, below a list row. Rows have a fixed height, so it lies over
@@ -239,4 +283,30 @@ pub fn tile_note(app: &FmApp, top: f32, to_left: bool, cx: &Context<FmApp>) -> O
         .rounded(t.radius_row)
         .text_color(t.fg);
     Some(deferred(note).into_any_element())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_file_is_offered_for_replacement() {
+        let text = |renaming_folder, by_folder| Problem::taken("docs".into(), renaming_folder, by_folder).text();
+        assert!(text(false, false).contains("Enter again replaces it"));
+        for (renaming_folder, by_folder) in [(false, true), (true, true), (true, false)] {
+            assert!(!text(renaming_folder, by_folder).contains("replaces"));
+        }
+        assert!(text(false, true).starts_with("A folder named docs is already here."));
+        assert!(text(true, false).starts_with("A file named docs is already here."));
+    }
+
+    #[test]
+    fn errors_are_said_in_words() {
+        // EPERM, ENOENT, EACCES, EBUSY, EISDIR, EROFS, ENAMETOOLONG, ENOTEMPTY and one unknown.
+        for code in [1, 2, 13, 16, 21, 30, 36, 39, 9999] {
+            let text = reason(&io::Error::from_raw_os_error(code));
+            assert!(!text.contains("os error") && !text.contains("(os"), "{text}");
+        }
+        assert_eq!(reason(&io::Error::from_raw_os_error(36)), "This name is too long");
+    }
 }
