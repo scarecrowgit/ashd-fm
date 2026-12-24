@@ -40,7 +40,7 @@ window. Each region is a module exposing:
 |---|---|---|
 | `app.rs` `main.rs` `actions.rs` `theme.rs` `ui.rs` `icons.rs` `fs_model.rs` `text_input.rs` `assets.rs` `chrome.rs` | shell, tokens, shared kit | **shared — see rules** |
 | `sidebar.rs` `git.rs` | sidebar §4.1, git status | sidebar agent |
-| `toolbar.rs` | toolbar §4.2 | toolbar agent |
+| `toolbar.rs` | header: title, path field, filter, search inside folders, sort menu | toolbar agent |
 | `file_view.rs` | list §4.3, grid §4.4, states §6, rename, selection bar, drag & drop | file-view agent |
 | `preview_content.rs` `preview.rs` | preview data + pane §4.5 | preview agent |
 | `quicklook.rs` | Quick Look §5 | quicklook agent |
@@ -94,6 +94,11 @@ window. Each region is a module exposing:
   usage in its module doc. It inherits font/size/colour from its parent element.
 - `app.rs` — `Tab { path, entries, visible, cursor, selected, filter, load, scroll, … }`.
   Rows on screen are `tab.visible` (indices into `tab.entries`); use `tab.entry_at(row)`.
+  While a search inside folders shows its results (`tab.has_results()`), `tab.entries` are the
+  results and the folder's own rows wait in `tab.search`; `cwd()` is still the folder that is
+  searched. So a row may lie in any folder: use its `path`, not `cwd().join(name)`, and ask
+  `app.lists_many_folders()` (a search or a tag view) before assuming otherwise.
+  `app.shown_view()` is the view on screen: always the list while filtering or searching.
 
 ## Keyboard
 

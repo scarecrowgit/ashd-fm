@@ -548,10 +548,23 @@ fn popup(app: &FmApp, t: &Theme, cx: &mut Context<FmApp>) -> Option<AnyElement> 
             .p(px(6.))
             .bg(t.surface)
             .border_1()
-            .border_color(t.frame)
+            .border_color(gpui::transparent_black())
             .rounded(t.radius_control)
             .text_color(t.fg)
             .occlude(),
+    )
+    // GPUI paints a border over the children, so the lit edge would lie under the panel's own:
+    // the visible border is a child too.
+    .child(
+        div()
+            .absolute()
+            .top(px(-1.))
+            .bottom(px(-1.))
+            .left(px(-1.))
+            .right(px(-1.))
+            .border_1()
+            .border_color(t.frame)
+            .rounded(t.radius_control),
     );
 
     if let Some(error) = &st.error {

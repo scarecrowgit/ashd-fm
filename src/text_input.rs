@@ -582,9 +582,9 @@ impl Element for TextElement {
         let style = window.text_style();
 
         let t = theme(cx);
-        let (accent, muted) = (t.accent, t.fg_muted);
+        let (accent, subtle) = (t.accent, t.fg_subtle);
         let (display_text, text_color) = if content.is_empty() {
-            (input.placeholder.clone(), muted)
+            (input.placeholder.clone(), subtle)
         } else {
             (content, style.color)
         };
