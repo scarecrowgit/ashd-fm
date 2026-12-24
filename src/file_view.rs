@@ -44,6 +44,8 @@ const COL_GIT: f32 = 16.;
 const COL_SIZE: f32 = 64.;
 const COL_CHANGED: f32 = 76.;
 const COL_GAP: f32 = 12.;
+/// header: with a folder after it, a name stays whole up to this share of its column.
+const NAME_MAX: f32 = 0.8;
 const SELECTION_BAR_H: f32 = 44.;
 
 const GRID_MIN_TILE: f32 = 116.;
@@ -415,11 +417,10 @@ fn folder_in(root: &std::path::Path, entry: &Entry) -> Option<String> {
     (!folder.as_os_str().is_empty()).then(|| folder.display().to_string())
 }
 
-/// header: the folder after a name. Where there is no room for both, the name stays whole.
+/// header: the folder after a name. It is what gives way where there is no room for both
+/// (see `NAME_MAX`).
 fn folder_label(folder: String, cx: &App) -> Div {
-    let mut label = ui::small(folder, cx).min_w_0().truncate();
-    label.style().flex_shrink = Some(1000.);
-    label
+    ui::small(folder, cx).min_w_0().flex_shrink().truncate()
 }
 
 /// The name, or `name → target` for symlinks with the arrow and target subtle. The part that
@@ -468,6 +469,7 @@ fn list_row(app: &FmApp, row: usize, entry: &Entry, f: &Frame, cx: &mut Context<
                         .flex_shrink()
                         .truncate()
                         .when(entry.is_dir, |d| d.font_weight(FontWeight::MEDIUM))
+                        .when(f.tag_view || f.search_root.is_some(), |d| d.flex_none().max_w(gpui::relative(NAME_MAX)))
                         .when(look.cut, |d| d.italic()),
                     entry,
                     &look,
