@@ -415,6 +415,13 @@ fn folder_in(root: &std::path::Path, entry: &Entry) -> Option<String> {
     (!folder.as_os_str().is_empty()).then(|| folder.display().to_string())
 }
 
+/// header: the folder after a name. Where there is no room for both, the name stays whole.
+fn folder_label(folder: String, cx: &App) -> Div {
+    let mut label = ui::small(folder, cx).min_w_0().truncate();
+    label.style().flex_shrink = Some(1000.);
+    label
+}
+
 /// The name, or `name → target` for symlinks with the arrow and target subtle. The part that
 /// matches `needle` is underlined.
 fn name_text(entry: &Entry, needle: &str, t: &Theme) -> AnyElement {
@@ -469,9 +476,9 @@ fn list_row(app: &FmApp, row: usize, entry: &Entry, f: &Frame, cx: &mut Context<
                 )
                 .child(name_text(entry, &f.needle, t)),
             )
-            .when(f.tag_view, |d| d.child(ui::small(parent_label(entry), cx).min_w_0().flex_shrink().truncate()))
+            .when(f.tag_view, |d| d.child(folder_label(parent_label(entry), cx)))
             .when_some(f.search_root.as_ref().and_then(|root| folder_in(root, entry)), |d, folder| {
-                d.child(ui::small(folder, cx).min_w_0().flex_shrink().truncate())
+                d.child(folder_label(folder, cx))
             })
     };
     let name_cell = name_cell.when_some(tag_dots(f, entry), |d, dots| d.child(dots.ml(px(10.))));
