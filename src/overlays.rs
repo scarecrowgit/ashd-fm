@@ -28,7 +28,7 @@ use crate::{
     ops::{self, Job, JobState, UndoOp},
     text_input::TextInput,
     theme::{self, ease_standard, theme},
-    ui::{alpha, icon_button_sized, keycap, link, lit_edge, title},
+    ui::{alpha, icon_button_sized, keycap, link, lit_border, title},
 };
 
 actions!(
@@ -214,13 +214,19 @@ fn card(width: f32, content: Div, cx: &App) -> Div {
         .occlude()
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .child(content)
-        .child(lit_edge(f32::from(t.radius_panel), cx))
+        .child(lit_border(f32::from(t.radius_panel), cx))
 }
 
-/// Fill, border and corners of a card.
+/// Fill and corners of a card; its last child must be `lit_border`.
 fn card_frame(cx: &App) -> Div {
     let t = theme(cx);
-    div().relative().bg(t.surface).border_1().border_color(t.frame).rounded(t.radius_panel).text_color(t.fg)
+    div()
+        .relative()
+        .bg(t.surface)
+        .border_1()
+        .border_color(gpui::transparent_black())
+        .rounded(t.radius_panel)
+        .text_color(t.fg)
 }
 
 /// A dialog that has just opened: the layer fades in while the card comes up by 8 px.
@@ -630,7 +636,7 @@ fn render_jobs(app: &FmApp, window: &Window, cx: &mut Context<FmApp>) -> Option<
                     .child(ops::plural(count as u64, "job")),
             )
             .child(list)
-            .child(lit_edge(f32::from(t.radius_panel), cx))
+            .child(lit_border(f32::from(t.radius_panel), cx))
             .into_any_element(),
     )
 }
