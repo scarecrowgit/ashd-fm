@@ -99,11 +99,13 @@ struct Item {
     hint: Option<&'static str>,
     cmd: Cmd,
     disabled: bool,
+    /// A switch that is on: a check at the right.
+    on: bool,
 }
 
 impl Item {
     fn new(ic: Icon, label: impl Into<SharedString>, cmd: Cmd) -> Self {
-        Item { lead: Lead::Icon(ic), label: label.into(), hint: None, cmd, disabled: false }
+        Item { lead: Lead::Icon(ic), label: label.into(), hint: None, cmd, disabled: false, on: false }
     }
 
     fn plain(label: impl Into<SharedString>, cmd: Cmd) -> Self {
@@ -117,6 +119,11 @@ impl Item {
 
     fn disabled(mut self, disabled: bool) -> Self {
         self.disabled = disabled;
+        self
+    }
+
+    fn on(mut self, on: bool) -> Self {
+        self.on = on;
         self
     }
 
@@ -304,8 +311,12 @@ fn pinned_rows(app: &FmApp) -> Vec<Row> {
     ]
 }
 
+/// One label for both states, like in the sort menu.
+fn hidden_item(shown: bool) -> Item {
+    Item::new(Icon::Eye, "Show hidden files", Cmd::ToggleHidden).hint(".").on(shown)
+}
+
 fn empty_rows(app: &FmApp) -> Vec<Row> {
-    let hidden = if app.show_hidden { "Leave out hidden files" } else { "Show hidden files" };
     let mut rows = vec![
         Row::Item(Item::new(Icon::File, "New file", Cmd::NewFile)),
         Row::Item(Item::new(Icon::Folder, "New folder", Cmd::NewFolder)),
@@ -316,7 +327,7 @@ fn empty_rows(app: &FmApp) -> Vec<Row> {
                 .hint("T")
                 .disabled(app.overlays.caps.terminal.is_none()),
         ),
-        Row::Item(Item::new(Icon::Eye, hidden, Cmd::ToggleHidden).hint(".")),
+        Row::Item(hidden_item(app.show_hidden)),
     ];
     // Not in a tag view: that location is not a folder.
     if let Some(dir) = app.real_cwd() {
@@ -1063,6 +1074,9 @@ fn panel(
             .when(lit, |d| d.bg(t.line))
             .children(lead)
             .child(div().flex_1().min_w_0().truncate().child(item.label.clone()))
+            .when(item.on, |d| {
+                d.child(icon(Icon::Check, 16.).text_color(if lit { t.fg_strong } else { t.fg_muted }))
+            })
             .children(hint.map(|hint| div().flex_none().text_color(t.fg_subtle).child(hint)));
         body = body.child(if item.disabled {
             el.opacity(0.4)
@@ -1198,6 +1212,13 @@ mod tests {
         assert_eq!(common_folder(&paths(&["/a/b/x", "/a/c/d/y"])), Some("/a".into()));
         assert_eq!(common_folder(&paths(&["/a/b/x", "/a/b"])), Some("/a".into()));
         assert_eq!(common_folder(&[]), None);
+    }
+
+    #[test]
+    fn hidden_files_are_a_switch() {
+        let (off, on) = (hidden_item(false), hidden_item(true));
+        assert_eq!(off.label, on.label);
+        assert_eq!((off.on, on.on), (false, true));
     }
 
     #[test]
