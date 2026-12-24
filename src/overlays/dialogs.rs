@@ -122,8 +122,28 @@ pub(super) fn on_rename_input_event(
 /// One side of the question. The older of the two is dimmed.
 fn conflict_side(heading: &'static str, info: &FileInfo, older: bool, cx: &App) -> Div {
     let t = theme(cx);
+    const RADIUS: f32 = 8.;
+    let faded = if older { 0.45 } else { 1. };
     let picture = if info.dims.is_some() {
-        img(info.path.clone()).size_full().object_fit(ObjectFit::Cover).rounded(t.radius_row).into_any_element()
+        // A picture that fills its box is cut straight by it: round the corners with a frame
+        // in the colour of the card.
+        let out = px(-RADIUS);
+        div()
+            .relative()
+            .size_full()
+            .overflow_hidden()
+            .child(img(info.path.clone()).size_full().object_fit(ObjectFit::Cover).opacity(faded))
+            .child(
+                div()
+                    .absolute()
+                    .top(out)
+                    .left(out)
+                    .right(out)
+                    .bottom(out)
+                    .border(px(RADIUS))
+                    .border_color(t.surface)
+                    .rounded(px(2. * RADIUS)),
+            )
     } else {
         div()
             .size_full()
@@ -133,9 +153,9 @@ fn conflict_side(heading: &'static str, info: &FileInfo, older: bool, cx: &App) 
             .bg(t.bg)
             .border_1()
             .border_color(t.line)
-            .rounded(t.radius_row)
+            .rounded(px(RADIUS))
+            .opacity(faded)
             .child(icon(FileType::from_name(&info.name, info.is_dir).icon(), 24.).text_color(t.fg_muted))
-            .into_any_element()
     };
     let size = if info.is_dir { "Folder".to_string() } else { format_size(info.size) };
     let mut facts = format!("{size}, {}", format_mtime(info.modified));
@@ -146,7 +166,7 @@ fn conflict_side(heading: &'static str, info: &FileInfo, older: bool, cx: &App) 
         .flex_1()
         .min_w_0()
         .child(small(heading, cx))
-        .child(div().h(px(72.)).my(px(8.)).when(older, |d| d.opacity(0.45)).child(picture))
+        .child(div().h(px(72.)).my(px(8.)).child(picture))
         .child(
             div()
                 .truncate()
@@ -337,7 +357,8 @@ pub(super) fn render_confirm(app: &FmApp, cx: &mut Context<FmApp>) -> Option<Any
     } else {
         "They skip the trash. This cannot be undone."
     };
-    let names: Vec<String> = paths.iter().map(|p| truncate_middle(&ops::name_of(p), 44)).collect();
+    let mut names: Vec<String> = paths.iter().map(|p| truncate_middle(&ops::name_of(p), 44)).collect();
+    names.sort_by(|a, b| fs_model::natural_cmp(a, b));
 
     let content = div()
         .p(px(24.))

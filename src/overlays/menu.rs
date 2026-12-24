@@ -735,14 +735,11 @@ pub(super) fn open_file(app: &mut FmApp, path: &Path, cx: &mut Context<FmApp>) {
     let path = path.to_path_buf();
     let task = cx.background_spawn({
         let path = path.clone();
-        async move { file_mime(&path).and_then(|mime| default_id(&mime)) }
+        async move { file_mime(&path).and_then(|mime| default_app(&mime)) }
     });
     cx.spawn(async move |this, cx| {
         let default = task.await;
-        this.update(cx, |app, cx| match default {
-            Some(_) => ops::open_external(&path, cx),
-            None => launch(app, &program, &path, cx),
-        })
+        this.update(cx, |app, cx| launch(app, &default.unwrap_or(program), &path, cx))
         .ok();
     })
     .detach();
@@ -901,6 +898,12 @@ fn file_mime(path: &Path) -> Option<String> {
 /// Desktop entry file of the default application.
 fn default_id(mime: &str) -> Option<String> {
     command_line("xdg-mime", &["query".as_ref(), "default".as_ref(), mime.as_ref()])
+}
+
+fn default_app(mime: &str) -> Option<AppChoice> {
+    let id = default_id(mime)?;
+    let text = data_dirs().iter().find_map(|dir| fs::read_to_string(dir.join("applications").join(&id)).ok())?;
+    parse_desktop(&text, mime).map(|(app, _)| app)
 }
 
 /// Split an `Exec=` value into arguments (double quotes and backslash escapes).
