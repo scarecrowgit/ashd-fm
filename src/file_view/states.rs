@@ -132,6 +132,12 @@ pub fn empty(app: &FmApp, cx: &mut Context<FmApp>) -> AnyElement {
         let body = "Add the tag from a file's menu, or drop files on it in the sidebar.";
         return block(title, body, Vec::new(), cx);
     }
+    let is_trash = app.cwd() == fs_model::trash_dir();
+    let hidden = app.tab().entries.len();
+    if is_trash && hidden == 0 {
+        let body = "Files you move here stay until you delete them for good.";
+        return block("The trash is empty", body, Vec::new(), cx);
+    }
     let new_file = |kind, cx: &mut Context<FmApp>| {
         act("state-new-file", "New file", kind, |_, window, cx| window.dispatch_action(Box::new(actions::NewFile), cx), cx)
     };
@@ -141,11 +147,13 @@ pub fn empty(app: &FmApp, cx: &mut Context<FmApp>) -> AnyElement {
         };
         act("state-new-folder", "New folder", ButtonKind::Secondary, go, cx)
     };
-    let hidden = app.tab().entries.len();
     if hidden > 0 {
         let body = format!("{} not shown.", if hidden == 1 { "One item is".into() } else { format!("{hidden} items are") });
         let show = act("state-show-hidden", "Show hidden files", ButtonKind::Primary, |this, _, cx| this.set_show_hidden(true, cx), cx);
-        let buttons = vec![show, new_file(ButtonKind::Secondary, cx), new_folder(cx)];
+        let buttons = match is_trash {
+            true => vec![show],
+            false => vec![show, new_file(ButtonKind::Secondary, cx), new_folder(cx)],
+        };
         return block("Only hidden files here", body, buttons, cx);
     }
     let buttons = vec![new_file(ButtonKind::Primary, cx), new_folder(cx)];

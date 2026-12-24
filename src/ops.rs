@@ -121,6 +121,8 @@ pub struct Job {
     last_reload: Instant,
     /// Started by pasting a cut: clear the clipboard when it succeeds.
     from_cut: bool,
+    /// Where the cursor was when the job started.
+    cursor: Option<PathBuf>,
 }
 
 impl Job {
@@ -333,6 +335,7 @@ fn start_job(
         sample_bytes: 0,
         last_reload: now,
         from_cut,
+        cursor: app.cursor_entry().map(|e| e.path.clone()),
     };
     job.title = job.make_title();
     app.ops.jobs.push(job);
@@ -420,10 +423,23 @@ fn on_job_event(app: &mut FmApp, id: u64, event: Event, cx: &mut Context<FmApp>)
     cx.notify();
 }
 
+/// Where the cursor goes when a job is done: on the first thing it brought into the folder on
+/// screen (`cwd`), unless the user has moved it since the job started (`before`, `now`).
+fn cursor_after(before: Option<&Path>, now: Option<&Path>, created: &[PathBuf], cwd: &Path) -> Option<PathBuf> {
+    created.iter().find(|path| path.parent() == Some(cwd)).filter(|_| before == now).cloned()
+}
+
 fn finish_job(app: &mut FmApp, job: Job, result: Result<Outcome, Stop>, cx: &mut Context<FmApp>) {
     let kind = job.kind;
     match result {
         Ok(outcome) => {
+            if app.tab().id == job.tab_id && !app.tab().has_results() {
+                let now = app.cursor_entry().map(|e| e.path.as_path());
+                let landed = cursor_after(job.cursor.as_deref(), now, &outcome.created, app.cwd());
+                if landed.is_some() {
+                    app.tab_mut().pending_cursor = landed;
+                }
+            }
             if job.from_cut && app.ops.clipboard.as_ref().is_some_and(|c| c.mode == ClipMode::Cut && c.paths == job.sources) {
                 app.ops.clipboard = None;
             }
@@ -509,15 +525,32 @@ pub fn resolve_conflict(
 
 // ── undo ─────────────────────────────────────────────────────────────────────
 
+/// The first item that undoing `op` puts back into `cwd`, as a path in `cwd`.
+fn first_back(op: &UndoOp, cwd: &Path) -> Option<PathBuf> {
+    // The trash notes real paths; `cwd` may lead through a link.
+    let real = fs::canonicalize(cwd).ok()?;
+    let here = |path: PathBuf| {
+        let parent = path.parent()?;
+        (parent == cwd || parent == real).then(|| Some(cwd.join(path.file_name()?)))?
+    };
+    match op {
+        UndoOp::Created(_) => None,
+        UndoOp::Moved(pairs) => pairs.iter().find_map(|(from, _)| here(from.clone())),
+        UndoOp::Trashed(items) => items.iter().find_map(|item| here(item.original_path())),
+    }
+}
+
 /// Reverse a finished operation (the toast's **Undo**). Best effort.
-pub fn undo(_app: &mut FmApp, op: UndoOp, cx: &mut Context<FmApp>) {
+pub fn undo(app: &mut FmApp, op: UndoOp, cx: &mut Context<FmApp>) {
     // Moved items go back where they were, and so do their tags.
     let moved_back: Vec<(PathBuf, PathBuf)> = match &op {
         UndoOp::Moved(pairs) => pairs.iter().map(|(from, to)| (to.clone(), from.clone())).collect(),
         _ => Vec::new(),
     };
+    let cwd = app.cwd().to_path_buf();
     let task = cx.background_spawn(async move {
-        match op {
+        let back = first_back(&op, &cwd);
+        let result = match op {
             UndoOp::Created(paths) => {
                 let existing: Vec<PathBuf> = paths.into_iter().filter(|p| transfer::exists(p)).collect();
                 let n = existing.len();
@@ -528,13 +561,20 @@ pub fn undo(_app: &mut FmApp, op: UndoOp, cx: &mut Context<FmApp>) {
                 let n = items.len();
                 trash::os_limited::restore_all(items).map(|_| n).map_err(|e| e.to_string())
             }
-        }
+        };
+        (result, back)
     });
     cx.spawn(async move |this, cx| {
-        let result = task.await;
+        let (result, back) = task.await;
         this.update(cx, |app, cx| {
             match result {
                 Ok(n) => {
+                    // The cursor goes to what is back, if its folder is still on screen.
+                    if !app.lists_many_folders()
+                        && let Some(path) = back.filter(|path| path.parent() == Some(app.cwd()))
+                    {
+                        app.tab_mut().pending_cursor = Some(path);
+                    }
                     sidebar::move_tags(app, &moved_back, cx);
                     overlays::toast(app, format!("Undone for {}", plural(n as u64, "item")), cx)
                 }
@@ -620,7 +660,13 @@ pub fn delete_permanently(_app: &mut FmApp, paths: Vec<PathBuf>, cx: &mut Contex
         let mut error = None;
         for path in &paths {
             match transfer::remove_tree(path) {
-                Ok(()) => gone.push(path.clone()),
+                Ok(()) => {
+                    // The trash's note about it would stay behind.
+                    if let Some(note) = fs_model::trash_note(path) {
+                        let _ = fs::remove_file(note);
+                    }
+                    gone.push(path.clone())
+                }
                 Err(e) => {
                     error.get_or_insert(format!("{}: {e}", name_of(path)));
                 }
@@ -747,3 +793,26 @@ pub fn act_new_folder(app: &mut FmApp, _: &NewFolder, _window: &mut Window, cx: 
     create_new(app, true, cx);
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cursor_lands_on_what_arrived() {
+        let created = [PathBuf::from("/other/x"), PathBuf::from("/d/a copy.txt"), PathBuf::from("/d/b")];
+        let (a, b, cwd) = (Path::new("/d/a.txt"), Path::new("/d/b.txt"), Path::new("/d"));
+        assert_eq!(cursor_after(Some(a), Some(a), &created, cwd), Some("/d/a copy.txt".into()));
+        assert_eq!(cursor_after(None, None, &created, cwd), Some("/d/a copy.txt".into()));
+        // Moved on since, or shown elsewhere.
+        assert_eq!(cursor_after(Some(a), Some(b), &created, cwd), None);
+        assert_eq!(cursor_after(Some(a), Some(a), &created, Path::new("/e")), None);
+    }
+
+    #[test]
+    fn undo_finds_what_comes_back() {
+        let dir = std::env::temp_dir();
+        let op = UndoOp::Moved(vec![("/elsewhere/a".into(), "/x/a".into()), (dir.join("b"), "/x/b".into())]);
+        assert_eq!(first_back(&op, &dir), Some(dir.join("b")));
+        assert_eq!(first_back(&UndoOp::Created(vec![dir.join("b")]), &dir), None);
+    }
+}

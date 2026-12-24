@@ -175,7 +175,12 @@ fn foreign_owner(path: &Path) -> Option<String> {
 /// Read a directory (blocking — call it from the background executor). `found` is set to the
 /// number of items as soon as their names are known; reading what they are takes longer.
 pub fn read_dir(path: &Path, found: &AtomicUsize) -> Result<Vec<Entry>, DirError> {
-    let rd = fs::read_dir(path).map_err(|e| match e.kind() {
+    let rd = match fs::read_dir(path) {
+        // The trash is made when the first thing goes there. Until then it is empty.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && path == trash_dir() => return Ok(Vec::new()),
+        rd => rd,
+    };
+    let rd = rd.map_err(|e| match e.kind() {
         std::io::ErrorKind::PermissionDenied => DirError::PermissionDenied { owner: foreign_owner(path) },
         std::io::ErrorKind::NotFound => DirError::NotFound,
         _ => DirError::Other(e.to_string()),
@@ -336,6 +341,18 @@ pub fn trash_dir() -> PathBuf {
         .join("Trash/files")
 }
 
+/// The note about `path` (where it came from, when it was deleted) that the trash keeps next to
+/// it, if `path` itself is an item of the trash.
+pub fn trash_note(path: &Path) -> Option<PathBuf> {
+    let files = trash_dir();
+    if path.parent() != Some(files.as_path()) {
+        return None;
+    }
+    let mut name = path.file_name()?.to_os_string();
+    name.push(".trashinfo");
+    Some(files.with_file_name("info").join(name))
+}
+
 /// Scheme of the virtual "tag view" location: a tab whose `path` is `tag://red` lists every
 /// item tagged `red` (see `FmApp::load_active`). It is not a directory on disk.
 pub const TAG_SCHEME: &str = "tag://";
@@ -444,6 +461,27 @@ mod tests {
         assert!(format_changed(Some(now)).contains(':'));
         assert_eq!(format_changed(None), "—");
         assert_eq!(FileType::from_name("justfile", false), FileType::Code);
+    }
+
+    #[test]
+    fn trash_that_was_never_used_is_empty() {
+        let found = AtomicUsize::new(0);
+        // The test account may have a trash; then this only checks that it can be read.
+        if !trash_dir().exists() {
+            assert_eq!(read_dir(&trash_dir(), &found).map(|entries| entries.len()), Ok(0));
+        }
+        let gone = trash_dir().join("no such folder");
+        assert_eq!(read_dir(&gone, &found).map(|entries| entries.len()), Err(DirError::NotFound));
+    }
+
+    #[test]
+    fn notes_of_the_trash() {
+        let trash = trash_dir();
+        let note = trash.parent().unwrap().join("info/a b.txt.trashinfo");
+        assert_eq!(trash_note(&trash.join("a b.txt")), Some(note));
+        // What lies inside a trashed folder has no note of its own.
+        assert_eq!(trash_note(&trash.join("dir/a.txt")), None);
+        assert_eq!(trash_note(Path::new("/home/me/a.txt")), None);
     }
 
     #[test]
