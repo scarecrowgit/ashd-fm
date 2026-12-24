@@ -831,6 +831,29 @@ fn pin_zone(app: &FmApp, t: &Theme, cx: &mut Context<FmApp>) -> AnyElement {
         .into_any_element()
 }
 
+/// The row that says where you are.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Here {
+    Pinned(usize),
+    Place(usize),
+    Drive(usize),
+}
+
+/// Only a row for this very folder says so; a folder without one has no mark. A pinned folder
+/// goes before a place, a place before a drive. (A tag view is marked in its own section.)
+fn here<'a>(
+    cwd: &Path,
+    mut pinned: impl Iterator<Item = &'a Path>,
+    mut places: impl Iterator<Item = &'a Path>,
+    mut drives: impl Iterator<Item = (usize, &'a Path)>,
+) -> Option<Here> {
+    pinned
+        .position(|path| path == cwd)
+        .map(Here::Pinned)
+        .or_else(|| places.position(|path| path == cwd).map(Here::Place))
+        .or_else(|| drives.find(|(_, path)| *path == cwd).map(|(ix, _)| Here::Drive(ix)))
+}
+
 pub fn render(app: &mut FmApp, width: f32, cx: &mut Context<FmApp>) -> AnyElement {
     let t = theme(cx).clone();
     let cwd = app.cwd().to_path_buf();
@@ -840,22 +863,12 @@ pub fn render(app: &mut FmApp, width: f32, cx: &mut Context<FmApp>) -> AnyElemen
     let sb = &app.sidebar;
     let section = |children: Vec<AnyElement>| div().flex().flex_col().flex_none().children(children);
 
-    // Where you are: a pinned folder itself, else the deepest place or removable drive that
-    // contains the cwd (a tag view is marked in its own section).
-    let pinned_here = sb.pinned.contains(&cwd);
-    let elsewhere = pinned_here || fs_model::tag_of(&cwd).is_some();
-    let depth = |path: &Path| (!elsewhere && cwd.starts_with(path)).then(|| path.components().count());
-    let place_here = sb.places.iter().enumerate().filter_map(|(ix, p)| Some((depth(&p.path)?, ix))).max();
-    let drive_here = sb
-        .mounts
-        .iter()
-        .enumerate()
-        .filter(|(_, m)| m.shown && m.mount != Path::new("/"))
-        .filter_map(|(ix, m)| Some((depth(&m.mount)?, ix)))
-        .max()
-        .filter(|(drive, _)| place_here.is_none_or(|(place, _)| *drive > place));
-    let active_place = place_here.filter(|_| drive_here.is_none()).map(|(_, ix)| ix);
-    let active_drive = drive_here.map(|(_, ix)| ix);
+    let here = here(
+        &cwd,
+        sb.pinned.iter().map(PathBuf::as_path),
+        sb.places.iter().map(|p| p.path.as_path()),
+        sb.mounts.iter().enumerate().filter(|(_, m)| m.shown).map(|(ix, m)| (ix, m.mount.as_path())),
+    );
 
     let mut places = vec![group_header("places", cx).into_any_element()];
     for (ix, place) in sb.places.iter().enumerate() {
@@ -864,7 +877,7 @@ pub fn render(app: &mut FmApp, width: f32, cx: &mut Context<FmApp>) -> AnyElemen
             lead: Lead::Icon(place.icon),
             name: place.name.clone(),
             meta: place.meta.clone(),
-            active: active_place == Some(ix),
+            active: here == Some(Here::Place(ix)),
         };
         places.push(with_navigation(app, item(spec, &t, cx), Spot::Place, &place.path, cx).into_any_element());
     }
@@ -881,7 +894,7 @@ pub fn render(app: &mut FmApp, width: f32, cx: &mut Context<FmApp>) -> AnyElemen
                 lead: Lead::Icon(Icon::Pin),
                 name: fs_model::short_name(path).into(),
                 meta: None,
-                active: *path == cwd,
+                active: here == Some(Here::Pinned(ix)),
             };
             let (menu_path, drag_path) = (path.clone(), path.clone());
             let (tip, label) = (SharedString::from(fs_model::display_path(path)), spec.name.clone());
@@ -911,7 +924,7 @@ pub fn render(app: &mut FmApp, width: f32, cx: &mut Context<FmApp>) -> AnyElemen
 
     let mut drives = vec![group_header("drives", cx).into_any_element()];
     for (ix, m) in sb.mounts.iter().enumerate().filter(|(_, m)| m.shown) {
-        let el = device(ix, m, active_drive == Some(ix), &t, cx);
+        let el = device(ix, m, here == Some(Here::Drive(ix)), &t, cx);
         drives.push(with_navigation(app, el, Spot::Drive, &m.mount, cx).into_any_element());
     }
 
@@ -972,4 +985,30 @@ pub fn render(app: &mut FmApp, width: f32, cx: &mut Context<FmApp>) -> AnyElemen
         )
         .child(div().absolute().top_0().bottom_0().right_0().w(px(1.)).bg(t.line))
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_folder_itself_is_marked() {
+        let mark = |cwd: &str| {
+            let path = |p: &'static str| Path::new(p);
+            here(
+                Path::new(cwd),
+                [path("/home/me/nix"), path("/run/media/me/KINGSTON")].into_iter(),
+                [path("/home/me"), path("/home/me/Music"), path("/")].into_iter(),
+                [(0, path("/")), (3, path("/mnt/storage"))].into_iter(),
+            )
+        };
+        assert_eq!(mark("/home/me"), Some(Here::Place(0)));
+        assert_eq!(mark("/home/me/nix"), Some(Here::Pinned(0)));
+        assert_eq!(mark("/"), Some(Here::Place(2)));
+        assert_eq!(mark("/mnt/storage"), Some(Here::Drive(3)));
+        // Inside one of them is not there.
+        for cwd in ["/home/me/nix/docs", "/home/me/many", "/etc", "/mnt/storage/a", "tag://red"] {
+            assert_eq!(mark(cwd), None, "{cwd}");
+        }
+    }
 }
