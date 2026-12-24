@@ -316,6 +316,8 @@ struct TextLayoutInner {
     lines: SmallVec<[WrappedLine; 1]>,
     line_height: Pixels,
     wrap_width: Option<Pixels>,
+    /// ashd-fm patch: the width `lines` were cut to with an ellipsis, if they were asked to be.
+    truncate_width: Option<Pixels>,
     size: Option<Size<Pixels>>,
     bounds: Option<Bounds<Pixels>>,
 }
@@ -334,7 +336,7 @@ impl TextLayout {
             .line_height
             .to_pixels(font_size.into(), window.rem_size());
 
-        let mut runs = if let Some(runs) = runs {
+        let runs = if let Some(runs) = runs {
             runs
         } else {
             vec![text_style.to_run(text.len())]
@@ -370,12 +372,20 @@ impl TextLayout {
                         (None, "".into())
                     };
 
+                // ashd-fm patch: a flex item is measured without a width first, and that layout
+                // was then kept for its real, narrower width: the text was clipped instead of
+                // getting its ellipsis. Reuse it only for the same width, or when it fits.
                 if let Some(text_layout) = element_state.0.borrow().as_ref()
-                    && text_layout.size.is_some()
+                    && let Some(size) = text_layout.size
                     && (wrap_width.is_none() || wrap_width == text_layout.wrap_width)
+                    && (truncate_width == text_layout.truncate_width
+                        || (text_layout.truncate_width.is_none()
+                            && truncate_width.is_some_and(|width| size.width <= width)))
                 {
-                    return text_layout.size.unwrap();
+                    return size;
                 }
+                // Truncating shortens the runs; a later measurement starts from the whole text.
+                let mut runs = runs.clone();
 
                 let mut line_wrapper = cx.text_system().line_wrapper(text_style.font(), font_size);
                 let text = if let Some(truncate_width) = truncate_width {
@@ -406,6 +416,7 @@ impl TextLayout {
                         len: 0,
                         line_height,
                         wrap_width,
+                        truncate_width,
                         size: Some(Size::default()),
                         bounds: None,
                     });
@@ -424,6 +435,7 @@ impl TextLayout {
                     len,
                     line_height,
                     wrap_width,
+                    truncate_width,
                     size: Some(size),
                     bounds: None,
                 });

@@ -347,12 +347,22 @@ pub fn show_toast(app: &mut FmApp, toast: Toast, cx: &mut Context<FmApp>) {
     cx.notify();
 }
 
-/// Plain confirmation toast: "3 files copied to clipboard".
 /// Start the user's terminal (`$TERMINAL`, else the first one installed) in `dir`.
 pub fn open_terminal(app: &mut FmApp, dir: &std::path::Path, cx: &mut Context<FmApp>) {
     menu::open_terminal(app, dir, cx);
 }
 
+/// Pack `paths` into a `.tar.zst` next to them.
+pub fn compress(app: &mut FmApp, paths: Vec<PathBuf>, cx: &mut Context<FmApp>) {
+    menu::compress(app, paths, cx);
+}
+
+/// `tar` is installed, so [`compress`] can work.
+pub fn can_compress(app: &FmApp) -> bool {
+    app.overlays.caps.tar
+}
+
+/// Plain confirmation toast: "3 files copied to clipboard".
 pub fn toast(app: &mut FmApp, text: impl Into<SharedString>, cx: &mut Context<FmApp>) {
     show_toast(app, Toast { text: text.into(), error: false, open: None, undo: None }, cx);
 }

@@ -178,7 +178,7 @@ pub(super) struct Menu {
 /// What exists on this machine (looked up once, off the main thread).
 #[derive(Clone, Debug, Default)]
 pub(super) struct Caps {
-    tar: bool,
+    pub(super) tar: bool,
     terminal: Option<String>,
 }
 
@@ -693,7 +693,7 @@ fn launch(app: &mut FmApp, choice: &AppChoice, path: &Path, cx: &mut Context<FmA
 }
 
 /// `tar --zstd -cf <name>.tar.zst` next to the items, in the background.
-fn compress(app: &mut FmApp, paths: Vec<PathBuf>, cx: &mut Context<FmApp>) {
+pub(super) fn compress(app: &mut FmApp, paths: Vec<PathBuf>, cx: &mut Context<FmApp>) {
     let Some(parent) = paths.first().and_then(|p| p.parent()).map(Path::to_path_buf) else { return };
     toast(app, format!("Compressing {}…", ops::describe(&paths)), cx);
     let task = cx.background_spawn({

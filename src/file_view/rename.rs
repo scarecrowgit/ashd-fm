@@ -8,7 +8,8 @@ use gpui::{AnyElement, Context, Div, Entity, Focusable, Window, deferred, div, p
 use crate::{
     app::FmApp,
     text_input::{TextInput, TextInputEvent},
-    theme::theme,
+    theme::{ROW_H, theme},
+    ui::small,
 };
 
 pub struct RenameState {
@@ -145,11 +146,11 @@ fn commit(app: &mut FmApp, window: &mut Window, cx: &mut Context<FmApp>) {
     }
     cx.notify();
     if new_name.contains('/') || new_name == "." || new_name == ".." {
-        state.problem = Some(Problem::Failed("not a valid name".into()));
+        state.problem = Some(Problem::Failed("This name cannot be used".into()));
         return;
     }
     let Some(dest) = state.path.parent().map(|parent| parent.join(&new_name)) else {
-        state.problem = Some(Problem::Failed("cannot rename this".into()));
+        state.problem = Some(Problem::Failed("This cannot be renamed".into()));
         return;
     };
     let confirmed = matches!(&state.problem, Some(Problem::Exists(name)) if *name == new_name);
@@ -169,51 +170,67 @@ fn commit(app: &mut FmApp, window: &mut Window, cx: &mut Context<FmApp>) {
     }
 }
 
-/// The 28-high field that replaces the name. `text_size` is 12 in rows, 11 in tiles.
-pub fn field(app: &FmApp, text_size: f32, cx: &Context<FmApp>) -> Div {
+/// The 28-high field that replaces the name. Its text lies where the name was.
+pub fn field(app: &FmApp, cx: &Context<FmApp>) -> Div {
     let t = theme(cx);
-    let has_problem = app.files.rename.as_ref().is_some_and(|s| s.problem.is_some());
     div()
         .h(px(28.))
-        .w_full()
+        .flex_1()
         .min_w_0()
         .flex()
         .items_center()
-        .px(px(8.))
+        .px(px(7.))
         .bg(t.bg)
         .border_1()
-        .border_color(if has_problem { t.err } else { t.accent })
-        .font_family(t.font_mono.clone())
-        .text_size(px(text_size))
-        .text_color(t.fg)
+        .border_color(t.fg_subtle)
+        .rounded(t.radius_sm)
+        .text_color(t.fg_strong)
         .child(app.files.rename_input.clone())
 }
 
-/// Message under the field (`README.md exists · ↵ replace, esc cancel`). It floats over the
-/// next row, `top` px below the top of its (relative) parent, because rows have a fixed height.
-pub fn message(app: &FmApp, top: f32, cx: &Context<FmApp>) -> Option<AnyElement> {
+fn problem_text(app: &FmApp) -> Option<String> {
+    Some(match app.files.rename.as_ref()?.problem.as_ref()? {
+        Problem::Exists(name) => format!("{name} is already here. Enter again replaces it, Esc keeps the old name."),
+        Problem::Failed(reason) => format!("{reason}. Esc keeps the old name."),
+    })
+}
+
+/// What is wrong with the name, below a list row. Rows have a fixed height, so it lies over
+/// the next one, `left` px from the row's edge (where names begin).
+pub fn row_note(app: &FmApp, left: f32, cx: &Context<FmApp>) -> Option<AnyElement> {
+    let text = problem_text(app)?;
     let t = theme(cx);
-    let text = match app.files.rename.as_ref()?.problem.as_ref()? {
-        Problem::Exists(name) => format!("{name} exists · ↵ replace, esc cancel"),
-        Problem::Failed(reason) => format!("{reason} · esc cancel"),
-    };
-    Some(
-        deferred(
-            div()
-                .absolute()
-                .top(px(top))
-                .left_0()
-                .h(px(22.))
-                .max_w_full()
-                .px(px(8.))
-                .flex()
-                .items_center()
-                .bg(t.surface)
-                .font_family(t.font_mono.clone())
-                .text_size(px(11.))
-                .text_color(t.err)
-                .child(div().truncate().child(text)),
-        )
-        .into_any_element(),
-    )
+    let note = small(text, cx)
+        .absolute()
+        .top(px(ROW_H))
+        .left_0()
+        .right_0()
+        .min_h(px(ROW_H))
+        .pt(px(6.))
+        .pb(px(10.))
+        .pl(px(left))
+        .pr(px(20.))
+        .bg(t.bg)
+        .text_color(t.fg);
+    Some(deferred(note).into_any_element())
+}
+
+/// The same below a grid tile, which is narrower than the sentence. `to_left`: grow to the
+/// left of the tile's right edge (for tiles on the right half).
+pub fn tile_note(app: &FmApp, top: f32, to_left: bool, cx: &Context<FmApp>) -> Option<AnyElement> {
+    let text = problem_text(app)?;
+    let t = theme(cx);
+    let note = small(text, cx)
+        .absolute()
+        .top(px(top))
+        .map(|d| if to_left { d.right_0() } else { d.left_0() })
+        .w(px(260.))
+        .px(px(12.))
+        .py(px(8.))
+        .bg(t.surface)
+        .border_1()
+        .border_color(t.frame)
+        .rounded(t.radius_row)
+        .text_color(t.fg);
+    Some(deferred(note).into_any_element())
 }

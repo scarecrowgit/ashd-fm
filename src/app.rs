@@ -8,6 +8,8 @@
 use std::{
     collections::BTreeSet,
     path::{Path, PathBuf},
+    sync::{Arc, atomic::AtomicUsize},
+    time::Instant,
 };
 
 use gpui::{
@@ -72,6 +74,9 @@ pub struct Tab {
     /// Live filter text (toolbar filter field).
     pub filter: String,
     pub load: LoadState,
+    /// While loading: when that began, and how many items the folder has (0 = not known yet).
+    pub loading_since: Instant,
+    pub found: Arc<AtomicUsize>,
     /// Scroll handle for the list view's `uniform_list`.
     pub scroll: UniformListScrollHandle,
     /// After the next load, put the cursor on this path…
@@ -95,6 +100,8 @@ impl Tab {
             anchor: None,
             filter: String::new(),
             load: LoadState::Loading,
+            loading_since: Instant::now(),
+            found: Arc::default(),
             scroll: UniformListScrollHandle::new(),
             pending_cursor: None,
             pending_rename: false,
@@ -368,7 +375,10 @@ impl FmApp {
         let (tab_id, generation, path) = (tab.id, tab.generation, tab.path.clone());
         if tab.entries.is_empty() {
             tab.load = LoadState::Loading;
+            tab.loading_since = Instant::now();
         }
+        tab.found = Arc::default();
+        let found = tab.found.clone();
         // A tag view has no directory: its entries are the tagged paths that still exist.
         let tagged = fs_model::tag_of(&path).map(|name| sidebar::paths_with_tag(self, name));
         let task = cx.background_spawn({
@@ -376,7 +386,7 @@ impl FmApp {
             async move {
                 match tagged {
                     Some(paths) => Ok(paths.iter().filter_map(|p| Entry::from_path(p)).collect()),
-                    None => fs_model::read_dir(&path),
+                    None => fs_model::read_dir(&path, &found),
                 }
             }
         });

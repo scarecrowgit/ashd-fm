@@ -6,6 +6,7 @@ use std::{
     fs,
     os::unix::fs::{MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
+    sync::atomic::{AtomicUsize, Ordering as AtomicOrdering},
     time::SystemTime,
 };
 
@@ -36,6 +37,7 @@ impl FileType {
             FileType::Archive => Icon::Archive,
             FileType::Audio => Icon::Music,
             FileType::Video => Icon::Video,
+            FileType::Markdown => Icon::TextLines,
             _ => Icon::File,
         }
     }
@@ -61,6 +63,9 @@ impl FileType {
             return FileType::Folder;
         }
         let lower = name.to_lowercase();
+        if matches!(lower.as_str(), "justfile" | "makefile" | "dockerfile" | "containerfile") {
+            return FileType::Code;
+        }
         let ext = lower.rsplit_once('.').map(|(_, e)| e).unwrap_or("");
         if lower.ends_with(".tar.gz") || lower.ends_with(".tar.zst") || lower.ends_with(".tar.xz") || lower.ends_with(".tar.bz2") {
             return FileType::Archive;
@@ -140,6 +145,16 @@ impl Entry {
         }
     }
 
+    /// Size column of the list: `6.8K` for files, `6 items` for folders, `—` when unknown.
+    pub fn list_size(&self) -> String {
+        match self.child_count {
+            _ if !self.is_dir => format_size(self.size),
+            Some(1) => "1 item".into(),
+            Some(n) => format!("{n} items"),
+            None => "—".into(),
+        }
+    }
+
     pub fn extension(&self) -> Option<&str> {
         if self.is_dir {
             return None;
@@ -151,19 +166,38 @@ impl Entry {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DirError {
-    PermissionDenied,
+    /// `owner`: the user the folder belongs to, when that is somebody else and has a name.
+    PermissionDenied { owner: Option<String> },
     NotFound,
     Other(String),
 }
 
-/// Read a directory (blocking — call it from the background executor).
-pub fn read_dir(path: &Path) -> Result<Vec<Entry>, DirError> {
+/// Name of the user who owns `path`, unless it is us (or nobody `/etc/passwd` knows).
+fn foreign_owner(path: &Path) -> Option<String> {
+    let uid = fs::metadata(path).ok()?.uid();
+    // SAFETY: geteuid has no preconditions.
+    if uid == unsafe { libc::geteuid() } {
+        return None;
+    }
+    let users = fs::read_to_string("/etc/passwd").ok()?;
+    users.lines().find_map(|line| {
+        let mut fields = line.split(':');
+        let name = fields.next()?;
+        (fields.nth(1)?.parse() == Ok(uid)).then(|| name.to_string())
+    })
+}
+
+/// Read a directory (blocking — call it from the background executor). `found` is set to the
+/// number of items as soon as their names are known; reading what they are takes longer.
+pub fn read_dir(path: &Path, found: &AtomicUsize) -> Result<Vec<Entry>, DirError> {
     let rd = fs::read_dir(path).map_err(|e| match e.kind() {
-        std::io::ErrorKind::PermissionDenied => DirError::PermissionDenied,
+        std::io::ErrorKind::PermissionDenied => DirError::PermissionDenied { owner: foreign_owner(path) },
         std::io::ErrorKind::NotFound => DirError::NotFound,
         _ => DirError::Other(e.to_string()),
     })?;
-    Ok(rd.filter_map(|e| e.ok()).filter_map(|e| Entry::from_path(&e.path())).collect())
+    let paths: Vec<PathBuf> = rd.filter_map(|e| e.ok()).map(|e| e.path()).collect();
+    found.store(paths.len(), AtomicOrdering::Relaxed);
+    Ok(paths.iter().filter_map(|path| Entry::from_path(path)).collect())
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -238,7 +272,7 @@ pub fn natural_cmp(a: &str, b: &str) -> Ordering {
     }
 }
 
-/// `812B`, `2.8K`, `11.4M`, `1.2G` — the compact mono style from the prototype.
+/// `812B`, `6.8K`, `14K`, `182M`, `1.2G`: one decimal below 10, none above.
 pub fn format_size(bytes: u64) -> String {
     const UNITS: [&str; 5] = ["B", "K", "M", "G", "T"];
     if bytes < 1024 {
@@ -250,7 +284,7 @@ pub fn format_size(bytes: u64) -> String {
         v /= 1024.;
         u += 1;
     }
-    if v >= 100. { format!("{v:.0}{}", UNITS[u]) } else { format!("{v:.1}{}", UNITS[u]) }
+    if v >= 9.95 { format!("{v:.0}{}", UNITS[u]) } else { format!("{v:.1}{}", UNITS[u]) }
 }
 
 /// `13 Nov 12:47` this year, `13 Nov 2024` otherwise.
@@ -263,6 +297,33 @@ pub fn format_mtime(t: Option<SystemTime>) -> String {
     } else {
         dt.format("%-d %b %Y").to_string()
     }
+}
+
+/// Changed column of the list: `14:20` today, `12 Nov` this year, `Nov 2024` before that.
+pub fn format_changed(t: Option<SystemTime>) -> String {
+    use chrono::{DateTime, Datelike, Local};
+    let Some(t) = t else { return "—".into() };
+    let (dt, now): (DateTime<Local>, _) = (t.into(), Local::now());
+    if dt.date_naive() == now.date_naive() {
+        dt.format("%H:%M").to_string()
+    } else if dt.year() == now.year() {
+        dt.format("%-d %b").to_string()
+    } else {
+        dt.format("%b %Y").to_string()
+    }
+}
+
+/// `4 812`: a count with its thousands apart.
+pub fn format_count(n: usize) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (ix, ch) in digits.chars().enumerate() {
+        if ix > 0 && (digits.len() - ix).is_multiple_of(3) {
+            out.push(' ');
+        }
+        out.push(ch);
+    }
+    out
 }
 
 /// `rwxr-xr-x`
@@ -381,6 +442,23 @@ pub fn path_from_arg(arg: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn list_formats() {
+        assert_eq!(format_size(912), "912B");
+        assert_eq!(format_size(6_961), "6.8K");
+        assert_eq!(format_size(14_336), "14K");
+        assert_eq!(format_size(10_239), "10K");
+        assert_eq!(format_size(182 << 20), "182M");
+        assert_eq!(format_count(7), "7");
+        assert_eq!(format_count(812), "812");
+        assert_eq!(format_count(4_812), "4 812");
+        assert_eq!(format_count(1_204_812), "1 204 812");
+        let now = SystemTime::now();
+        assert!(format_changed(Some(now)).contains(':'));
+        assert_eq!(format_changed(None), "—");
+        assert_eq!(FileType::from_name("justfile", false), FileType::Code);
+    }
 
     #[test]
     fn uri_arguments() {

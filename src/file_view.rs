@@ -1,10 +1,9 @@
-//! The main column below the toolbar: list view (§4.3), grid view (§4.4), the states of §6
-//! (empty / no results / permission denied / device unavailable / loading skeleton),
-//! inline rename, the floating selection bar and drag & drop.
+//! The main column below the header: selection bar, list view, grid view, what stands there
+//! when there are no rows (loading, empty, errors), inline rename and drag & drop.
 //!
 //! OWNER: file-view agent.
 //!
-//! - `states.rs` — skeleton and the centred empty / error blocks
+//! - `states.rs` — loading line and the empty / error blocks
 //! - `rename.rs` — inline rename
 //! - `dnd.rs`    — drag payload, ghost chip, drop targets, spring-open
 
@@ -16,9 +15,9 @@ mod states;
 use std::{cell::Cell, collections::HashMap, ops::Range, path::PathBuf, rc::Rc, sync::Arc};
 
 use gpui::{
-    AnyElement, App, ClickEvent, Context, Div, DragMoveEvent, Entity, Focusable, HighlightStyle, MouseButton, SharedString,
+    AnyElement, App, ClickEvent, Context, Div, DragMoveEvent, Entity, Focusable, FontWeight, HighlightStyle, Hsla, MouseButton, SharedString,
     MouseDownEvent, ObjectFit, Pixels, Point, ScrollStrategy, Stateful, StyledText, Subscription,
-    UniformListScrollHandle, Window, canvas, div, img, prelude::*, px, transparent_black, uniform_list,
+    UniformListScrollHandle, Window, canvas, div, img, prelude::*, px, uniform_list,
 };
 
 use crate::{
@@ -29,27 +28,37 @@ use crate::{
     overlays::{self, MenuTarget},
     text_input::TextInput,
     theme::{self, Theme, theme},
-    ui::{self, ButtonKind, alpha},
+    ui::{self, ButtonKind},
 };
 
 use dnd::{DragGhost, DragPayload, DropState};
 use rename::RenameState;
 
-// ── grid metrics (SPEC §4.4) ──────────────────────────────────────────────────
-const GRID_MIN_TILE: f32 = 160.;
-pub(super) const GRID_GAP: f32 = 10.;
-pub(super) const GRID_PAD: f32 = 14.;
+// ── metrics ───────────────────────────────────────────────────────────────────
+/// Left and right padding of rows and of everything in line with them.
+const PAD_L: f32 = 24.;
+const PAD_R: f32 = 20.;
+/// List columns between `PAD_L` and `PAD_R`: icon | name | git | size | changed.
+const COL_ICON: f32 = 20.;
+const COL_GIT: f32 = 16.;
+const COL_SIZE: f32 = 64.;
+const COL_CHANGED: f32 = 76.;
+const COL_GAP: f32 = 12.;
+const SELECTION_BAR_H: f32 = 44.;
+
+const GRID_MIN_TILE: f32 = 116.;
+pub(super) const GRID_GAP: f32 = 6.;
+pub(super) const GRID_PAD: f32 = 18.;
+pub(super) const GRID_TOP: f32 = 4.;
 /// Blank rows after the last entry, so a full folder still has empty area to
 /// right-click (new folder/file, paste) or drop onto. They are list items rather
 /// than padding: padding would also keep the cursor that far from the bottom edge
 /// while scrolling, so the gap would show everywhere instead of only at the end.
 const LIST_TAIL_ROWS: usize = 2;
 const GRID_TAIL_ROWS: usize = 1;
-const THUMB_H: f32 = 74.;
-const TILE_NAME_H: f32 = 16.;
-const TILE_SIZE_H: f32 = 14.;
-/// border + padding + thumbnail + gap + name + gap + size + padding + border
-pub(super) const TILE_H: f32 = 1. + 8. + THUMB_H + 8. + TILE_NAME_H + 8. + TILE_SIZE_H + 8. + 1.;
+const PICTURE_H: f32 = 52.;
+/// padding + picture + gap + name + padding
+pub(super) const TILE_H: f32 = 18. + PICTURE_H + 10. + 21. + 12.;
 /// Images above this size get an icon instead of a decoded thumbnail.
 const THUMB_MAX_BYTES: u64 = 20 * 1024 * 1024;
 
@@ -64,6 +73,9 @@ pub struct FileViewState {
     width: Rc<Cell<f32>>,
     rename_input: Entity<TextInput>,
     rename: Option<RenameState>,
+    /// The entry the last click was on: a double click counts only if both were on the same
+    /// one (the first can move the rows, by closing the selection bar).
+    clicked: Option<PathBuf>,
     drop: DropState,
     marquee: marquee::MarqueeState,
     _subscriptions: Vec<Subscription>,
@@ -83,6 +95,7 @@ impl FileViewState {
             width: Rc::new(Cell::new(0.)),
             rename_input,
             rename: None,
+            clicked: None,
             drop: DropState::default(),
             marquee: marquee::MarqueeState::default(),
             _subscriptions: subscriptions,
@@ -109,7 +122,7 @@ pub fn cancel(app: &mut FmApp, window: &mut Window, cx: &mut Context<FmApp>) -> 
     }
     if cx.has_active_drag() {
         cx.stop_active_drag(window);
-        app.files.drop = DropState { target: None, generation: app.files.drop.generation + 1 };
+        app.files.drop.set(None);
         cx.notify();
         return true;
     }
@@ -127,9 +140,12 @@ struct Frame {
     t: Theme,
     /// The multi-selection as a drag payload (shared by every selected row).
     selection: Option<Arc<Vec<PathBuf>>>,
+    /// A folder is in the multi-selection.
+    selected_folders: bool,
     /// Folder under an active drag.
     drop_target: Option<PathBuf>,
     drop_generation: usize,
+    drop_name: dnd::DropName,
     renaming: Option<PathBuf>,
     /// Tag names per tagged path (built once per frame, see `sidebar::tag_map`).
     tags: HashMap<PathBuf, Vec<SharedString>>,
@@ -143,8 +159,10 @@ impl Frame {
         Frame {
             t: theme(cx).clone(),
             selection: (!tab.selected.is_empty()).then(|| Arc::new(tab.targets())),
+            selected_folders: tab.selected_files_size().is_none(),
             drop_target: app.files.drop.target.clone().filter(|_| cx.has_active_drag()),
             drop_generation: app.files.drop.generation,
+            drop_name: app.files.drop.name.clone(),
             renaming: app.files.rename.as_ref().map(|r| r.path.clone()),
             tags: crate::sidebar::tag_map(app),
             tag_view: app.in_tag_view(),
@@ -183,11 +201,11 @@ impl Look {
     }
 }
 
-/// Up to three small coloured dots for the tags on an entry (nothing when untagged).
+/// A small dot for each tag on an entry (nothing when untagged).
 fn tag_dots(f: &Frame, entry: &Entry) -> Option<Div> {
     let names = f.tags.get(&entry.path).filter(|n| !n.is_empty())?;
-    Some(div().flex_none().flex().items_center().gap(px(3.)).children(
-        names.iter().take(3).map(|name| div().size(px(8.)).flex_none().rounded_full().bg(crate::sidebar::tag_color(name, &f.t))),
+    Some(div().flex_none().flex().items_center().gap(px(10.)).children(
+        names.iter().map(|name| div().size(px(6.)).flex_none().rounded_full().bg(crate::sidebar::tag_color(name, &f.t))),
     ))
 }
 
@@ -221,6 +239,7 @@ fn on_entry_click(app: &mut FmApp, row: usize, path: &PathBuf, ev: &ClickEvent, 
     if std::mem::take(&mut app.files.marquee.suppress_click) {
         return; // this mouse-up ended a rubber band
     }
+    let again = app.files.clicked.replace(path.clone()).as_ref() == Some(path);
     let Some(row) = current_row(app, row, path) else { return };
     let modifiers = ev.modifiers();
     if modifiers.shift {
@@ -235,7 +254,7 @@ fn on_entry_click(app: &mut FmApp, row: usize, path: &PathBuf, ev: &ClickEvent, 
     } else {
         app.clear_selection(cx);
         app.set_cursor(row, cx);
-        if ev.click_count() >= 2 {
+        if ev.click_count() >= 2 && again {
             app.open_cursor(cx);
         }
     }
@@ -299,15 +318,16 @@ fn drag_handle(el: Stateful<Div>, entry: &Entry, look: &Look, f: &Frame, cx: &mu
             Some(selection) if look.selected => selection.clone(),
             _ => Arc::new(vec![entry.path.clone()]),
         },
+        folders: if look.selected { f.selected_folders } else { entry.is_dir },
         icon: entry_icon(entry),
         image: has_thumbnail(entry).then(|| entry.path.clone()),
         thumb: Default::default(),
     };
+    let target = f.drop_name.clone();
     el.on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, _| this.files.marquee.press_on_handle = true))
-        .on_drag(payload, |payload: &DragPayload, offset, window, cx| {
+        .on_drag(payload, move |payload: &DragPayload, offset, window, cx| {
             dnd::load_thumbnail(payload, window.scale_factor(), cx);
-            let modifiers = window.modifiers();
-            cx.new(|_| DragGhost::new(payload, offset, modifiers))
+            cx.new(|_| DragGhost::new(payload, target.clone(), offset))
         })
 }
 
@@ -319,7 +339,7 @@ pub fn as_drop_target(app: &FmApp, el: Stateful<Div>, path: PathBuf, cx: &mut Co
     let is_target = app.files.drop.target.as_deref() == Some(path.as_path());
     let generation = app.files.drop.generation;
     el.relative()
-        .when(is_target, |d| d.child(dnd::outline(&t, generation, 0., 0.)))
+        .when(is_target, |d| d.child(dnd::outline(&t, generation, 0.)))
         .on_drag_move(cx.listener({
             let path = path.clone();
             move |this, ev: &DragMoveEvent<DragPayload>, _, cx| {
@@ -333,20 +353,22 @@ pub fn as_drop_target(app: &FmApp, el: Stateful<Div>, path: PathBuf, cx: &mut Co
         }))
 }
 
-// ── list view (SPEC §4.3) ─────────────────────────────────────────────────────
+// ── list view ─────────────────────────────────────────────────────────────────
 
 fn sort_label(app: &FmApp, text: &'static str, key: SortKey, cx: &mut Context<FmApp>) -> Stateful<Div> {
     let t = theme(cx);
-    let active = app.sort.key == key;
+    let (subtle, strong) = (t.fg_subtle, t.fg_strong);
+    // By name from A to Z is how a folder looks; only another order is worth an arrow.
+    let sorted = app.sort.key == key && (key != SortKey::Name || !app.sort.ascending);
     let chevron = if app.sort.ascending { Icon::ChevronUp } else { Icon::ChevronDown };
     div()
         .id(text)
         .flex()
         .items_center()
-        .gap(px(6.))
+        .gap(px(4.))
         .cursor_pointer()
-        .child(ui::label(text, cx).when(active, |l| l.text_color(t.fg)))
-        .when(active, |d| d.child(icon(chevron, 10.).text_color(t.accent)))
+        .when(sorted, |d| d.child(icon(chevron, 10.).text_color(subtle)))
+        .child(ui::label(text, cx).id("label").hover(move |s| s.text_color(strong)))
         .on_click(cx.listener(move |this, _, window, cx| {
             cx.stop_propagation();
             this.focus_list(window);
@@ -354,36 +376,35 @@ fn sort_label(app: &FmApp, text: &'static str, key: SortKey, cx: &mut Context<Fm
         }))
 }
 
-/// Header and rows share this column layout: `22 | 1fr | 70 | 120 | 96 | 24`, gap 12.
-/// The header's left padding includes the rows' 2px cursor border.
+/// Column names, on the same columns as the rows.
 fn list_header(app: &FmApp, cx: &mut Context<FmApp>) -> Div {
-    let line = theme(cx).line;
+    let right = |width: f32| div().w(px(width)).flex_none().flex().justify_end();
     div()
         .h(px(theme::LIST_HEADER_H))
         .flex_none()
         .flex()
         .items_center()
-        .gap(px(12.))
-        .pl(px(16.))
-        .pr(px(14.))
-        .border_b_1()
-        .border_color(line)
-        .child(div().w(px(22.)).flex_none())
+        .gap(px(COL_GAP))
+        .pl(px(PAD_L))
+        .pr(px(PAD_R))
+        .child(div().w(px(COL_ICON)).flex_none())
         .child(div().flex_1().min_w_0().flex().child(sort_label(app, "name", SortKey::Name, cx)))
-        .child(div().w(px(70.)).flex_none().flex().justify_end().child(sort_label(app, "size", SortKey::Size, cx)))
-        .child(div().w(px(120.)).flex_none().flex().child(sort_label(app, "modified", SortKey::Modified, cx)))
-        .child(div().w(px(96.)).flex_none().child(ui::label("perms", cx)))
-        .child(div().w(px(24.)).flex_none().child(ui::label("git", cx)))
+        .child(right(COL_SIZE).child(sort_label(app, "size", SortKey::Size, cx)))
+        .child(right(COL_CHANGED).child(sort_label(app, "changed", SortKey::Modified, cx)))
 }
 
-/// `name/`, or `name → target` for symlinks with the arrow and target muted.
+/// The name, or `name → target` for symlinks with the arrow and target subtle.
 fn name_text(entry: &Entry, t: &Theme) -> AnyElement {
-    let name = entry.display_name();
+    let name = entry.name.clone();
     match &entry.symlink_target {
         Some(target) if entry.is_symlink => {
             let text = format!("{name} → {}", target.display());
-            let muted = HighlightStyle { color: Some(t.fg_muted), ..Default::default() };
-            StyledText::new(text.clone()).with_highlights([(name.len()..text.len(), muted)]).into_any_element()
+            let subtle = HighlightStyle {
+                color: Some(t.fg_subtle),
+                font_weight: Some(FontWeight::NORMAL),
+                ..Default::default()
+            };
+            StyledText::new(text.clone()).with_highlights([(name.len()..text.len(), subtle)]).into_any_element()
         }
         _ => name.into_any_element(),
     }
@@ -392,38 +413,37 @@ fn name_text(entry: &Entry, t: &Theme) -> AnyElement {
 fn list_row(app: &FmApp, row: usize, entry: &Entry, f: &Frame, cx: &mut Context<FmApp>) -> AnyElement {
     let t = &f.t;
     let look = Look::of(app, row, entry, f);
-    let highlighted = look.cursor || look.selected;
-    let hover_bg = alpha(t.surface_2, 0.6);
+    let lit = look.cursor || look.selected;
+    // With several selected the cursor steps back: its row is marked, but the tick appears
+    // only where the selection would hide it.
+    let ticked = look.cursor && (f.selection.is_none() || look.selected);
+    let hover_bg = t.surface;
 
-    let name_cell = div().relative().flex_1().min_w_0().flex().items_center().gap(px(7.));
+    let name_cell = div().flex_1().min_w_0().flex().items_center().gap(px(10.));
     let name_cell = if look.renaming {
-        name_cell.child(rename::field(app, 12., cx)).children(rename::message(app, 29., cx))
+        name_cell.child(rename::field(app, cx).ml(px(-8.)))
     } else {
-        name_cell.when(look.selected, |d| d.child(div().w(px(3.)).h(px(14.)).flex_none().bg(t.accent))).child(
-            // Shrinks to the name, so the rest of the row is free for rubber-band selection.
-            drag_handle(
-                div().id(("name", row)).min_w_0().flex_shrink().truncate().when(look.cut, |d| d.italic()),
-                entry,
-                &look,
-                f,
-                cx,
+        name_cell
+            .child(
+                // Shrinks to the name, so the rest of the row is free for rubber-band selection.
+                drag_handle(
+                    div()
+                        .id(("name", row))
+                        .min_w_0()
+                        .flex_shrink()
+                        .truncate()
+                        .when(entry.is_dir, |d| d.font_weight(FontWeight::MEDIUM))
+                        .when(look.cut, |d| d.italic()),
+                    entry,
+                    &look,
+                    f,
+                    cx,
+                )
+                .child(name_text(entry, t)),
             )
-            .child(name_text(entry, t)),
-        )
-        .when_some(tag_dots(f, entry), |d, dots| d.child(dots))
-        .when(f.tag_view, |d| {
-            d.child(
-                div()
-                    .min_w_0()
-                    .flex_shrink()
-                    .truncate()
-                    .text_size(px(11.))
-                    .text_color(t.fg_muted)
-                    .child(parent_label(entry)),
-            )
-        })
+            .when(f.tag_view, |d| d.child(ui::small(parent_label(entry), cx).min_w_0().flex_shrink().truncate()))
     };
-    let meta = |width: f32| div().w(px(width)).flex_none().overflow_hidden().whitespace_nowrap().text_color(t.fg_muted);
+    let name_cell = name_cell.when_some(tag_dots(f, entry), |d, dots| d.child(dots.ml(px(10.))));
     let git = app.git.status_for(&entry.path);
 
     let el = div()
@@ -433,28 +453,50 @@ fn list_row(app: &FmApp, row: usize, entry: &Entry, f: &Frame, cx: &mut Context<
         .w_full()
         .flex()
         .items_center()
-        .gap(px(12.))
-        .px(px(14.))
-        .border_l_2()
-        .border_color(if look.cursor { t.accent } else { transparent_black() })
-        .font_family(t.font_mono.clone())
-        .text_size(px(12.))
-        .text_color(t.fg)
-        .map(|d| if highlighted { d.bg(t.surface_2) } else { d.hover(move |s| s.bg(hover_bg)) })
+        .gap(px(COL_GAP))
+        .pl(px(PAD_L))
+        .pr(px(PAD_R))
+        .text_color(if lit { t.fg_strong } else { t.fg })
+        .map(|d| match (look.selected, look.cursor) {
+            (true, _) => d.bg(t.line),
+            (_, true) => d.bg(t.surface_2),
+            _ => d.hover(move |s| s.bg(hover_bg)),
+        })
         .when(look.opacity < 1., |d| d.opacity(look.opacity))
         .child(
             div()
-                .w(px(22.))
+                .w(px(COL_ICON))
                 .flex_none()
-                .flex()
-                .child(icon(entry_icon(entry), 14.).text_color(if look.cursor { t.accent } else { t.fg_muted })),
+                .child(icon(entry_icon(entry), 18.).text_color(if lit { t.fg_strong } else { t.fg_muted })),
         )
         .child(name_cell)
-        .child(meta(70.).flex().justify_end().child(entry.size_label()))
-        .child(meta(120.).child(fs_model::format_mtime(entry.modified)))
-        .child(meta(96.).child(fs_model::format_perms(entry.mode)))
-        .child(div().w(px(24.)).flex_none().when_some(git, |d, status| d.text_color(status.color(t)).child(status.letter())))
-        .when(look.drop_target, |d| d.child(dnd::outline(t, f.drop_generation, 2., 0.)));
+        .child(div().w(px(COL_GIT)).flex_none().when_some(git, |d, status| {
+            d.child(
+                ui::num(status.letter(), cx)
+                    .id(("git", row))
+                    .text_color(status.color(t))
+                    .tooltip(move |_, cx| cx.new(|_| ui::TextTip(status.word().into())).into()),
+            )
+        }))
+        .child(
+            div()
+                .w(px(COL_SIZE))
+                .flex_none()
+                .flex()
+                .justify_end()
+                .child(ui::num(entry.list_size(), cx).flex_none().whitespace_nowrap()),
+        )
+        .child(
+            div()
+                .w(px(COL_CHANGED))
+                .flex_none()
+                .flex()
+                .justify_end()
+                .child(ui::small(fs_model::format_changed(entry.modified), cx).flex_none().whitespace_nowrap()),
+        )
+        .when(ticked, |d| d.child(ui::tick(cx)))
+        .when(look.renaming, |d| d.children(rename::row_note(app, PAD_L + COL_ICON + COL_GAP, cx)))
+        .when(look.drop_target, |d| d.child(dnd::outline(t, f.drop_generation, 0.)));
     wire(el, row, entry, cx).into_any_element()
 }
 
@@ -477,9 +519,9 @@ fn list_body(app: &FmApp, cx: &mut Context<FmApp>) -> AnyElement {
     .into_any_element()
 }
 
-// ── grid view (SPEC §4.4) ─────────────────────────────────────────────────────
+// ── grid view ─────────────────────────────────────────────────────────────────
 
-/// Auto-fill with a 160px minimum: as many columns as fit in `width`.
+/// Auto-fill with a 116px minimum: as many columns as fit in `width`.
 fn grid_columns_for(width: f32) -> usize {
     (((width - 2. * GRID_PAD + GRID_GAP) / (GRID_MIN_TILE + GRID_GAP)).floor() as usize).max(1)
 }
@@ -489,29 +531,35 @@ fn has_thumbnail(entry: &Entry) -> bool {
     entry.file_type == FileType::Image && !entry.is_dir && entry.size > 0 && entry.size <= THUMB_MAX_BYTES
 }
 
-fn thumbnail(row: usize, entry: &Entry, look: &Look, t: &Theme) -> Div {
-    let (ic, color, line) = (entry_icon(entry), if look.cursor { t.accent } else { t.fg_muted }, t.line);
-    let frame = div().h(px(THUMB_H)).w_full().flex_none().flex().items_center().justify_center().overflow_hidden().bg(t.bg);
+fn picture(row: usize, entry: &Entry, color: Hsla, t: &Theme) -> Div {
+    let (ic, line) = (entry_icon(entry), t.line);
+    let frame = div().w(px(72.)).h(px(PICTURE_H)).flex_none().flex().items_center().justify_center();
     if !has_thumbnail(entry) {
-        return frame.child(icon(ic, 26.).text_color(color));
+        return frame.child(icon(ic, 36.).text_color(color));
     }
     frame.child(
         img(entry.path.clone())
             .id(("thumb", row))
-            .size_full()
+            .w(px(72.))
+            .h(px(44.))
+            .rounded(px(4.))
             .flex()
             .items_center()
             .justify_center()
-            .object_fit(ObjectFit::Cover)
-            .with_loading(move || states::pulse(div().size_full().bg(line), "thumb-loading", 0).into_any_element())
-            .with_fallback(move || icon(ic, 26.).text_color(color).into_any_element()),
+            // Whole, so that the corners seen are the picture's own.
+            .object_fit(ObjectFit::Contain)
+            .with_loading(move || {
+                states::pulse(div().size_full().rounded(px(4.)).bg(line), "thumb-loading", 0).into_any_element()
+            })
+            .with_fallback(move || icon(ic, 36.).text_color(color).into_any_element()),
     )
 }
 
 fn grid_tile(app: &FmApp, row: usize, entry: &Entry, f: &Frame, cx: &mut Context<FmApp>) -> AnyElement {
     let t = &f.t;
     let look = Look::of(app, row, entry, f);
-    let highlighted = look.cursor || look.selected;
+    let lit = look.cursor || look.selected;
+    let hover_bg = t.surface;
 
     let el = div()
         .id(("tile", row))
@@ -519,61 +567,39 @@ fn grid_tile(app: &FmApp, row: usize, entry: &Entry, f: &Frame, cx: &mut Context
         .flex_1()
         .min_w_0()
         .h(px(TILE_H))
+        .pt(px(18.))
+        .px(px(8.))
         .flex()
         .flex_col()
-        .gap(px(8.))
-        .p(px(8.))
-        .border_1()
-        .border_color(if highlighted { t.accent } else { t.line })
-        .when(highlighted, |d| d.bg(t.surface_2))
+        .items_center()
+        .gap(px(10.))
+        .rounded(t.radius_row)
+        .text_color(if lit { t.fg_strong } else { t.fg })
+        .map(|d| match (look.selected, look.cursor) {
+            (true, _) => d.bg(t.line),
+            // With several selected, the cursor must not look like one of them.
+            (_, true) => d.bg(if f.selection.is_some() { t.surface_2 } else { t.line }),
+            _ => d.hover(move |s| s.bg(hover_bg)),
+        })
         .when(look.opacity < 1., |d| d.opacity(look.opacity))
-        .font_family(t.font_mono.clone())
-        .child(thumbnail(row, entry, &look, t));
+        .child(picture(row, entry, if lit { t.fg_strong } else { t.fg_muted }, t));
     let el = if look.renaming {
-        el.child(
-            div()
-                .relative()
-                .h(px(TILE_NAME_H + 8. + TILE_SIZE_H))
-                .flex()
-                .items_center()
-                .child(rename::field(app, 11., cx))
-                .children(rename::message(app, TILE_NAME_H + 8. + TILE_SIZE_H + 10., cx)),
-        )
+        let columns = app.files.grid_columns.max(1);
+        // The field is 7px higher than the name.
+        el.child(div().w_full().my(px(-3.5)).flex().child(rename::field(app, cx)))
+            .children(rename::tile_note(app, TILE_H + 4., row % columns >= columns.div_ceil(2), cx))
     } else {
         el.child(
+            // Not `text_center()`: with it a long name loses both ends instead of its tail.
             div()
-                .h(px(TILE_NAME_H))
+                .w_full()
                 .flex()
-                .items_center()
-                .gap(px(5.))
-                .child(
-                    div()
-                        .min_w_0()
-                        .flex_shrink()
-                        .line_height(px(TILE_NAME_H))
-                        .text_size(px(11.))
-                        .text_color(t.fg)
-                        .truncate()
-                        .when(look.cut, |d| d.italic())
-                        .child(entry.display_name()),
-                )
-                .when_some(tag_dots(f, entry), |d, dots| d.child(dots)),
-        )
-        .child(
-            div()
-                .h(px(TILE_SIZE_H))
-                .line_height(px(TILE_SIZE_H))
-                .text_size(px(10.))
-                .text_color(t.fg_muted)
-                .truncate()
-                .child(if f.tag_view {
-                    format!("{} · {}", entry.size_label(), parent_label(entry))
-                } else {
-                    entry.size_label()
-                }),
+                .flex_none()
+                .justify_center()
+                .child(div().min_w_0().truncate().when(look.cut, |d| d.italic()).child(entry.name.clone())),
         )
     };
-    let el = el.when(look.drop_target, |d| d.child(dnd::outline(t, f.drop_generation, 1., 1.)));
+    let el = el.when(look.drop_target, |d| d.child(dnd::outline(t, f.drop_generation, 8.)));
     let el = drag_handle(el, entry, &look, f, cx);
     wire(el, row, entry, cx).into_any_element()
 }
@@ -598,8 +624,8 @@ fn grid_body(app: &mut FmApp, cx: &mut Context<FmApp>) -> AnyElement {
                     div().h(px(TILE_H + GRID_GAP)).w_full().px(px(GRID_PAD)).flex().items_start().gap(px(GRID_GAP)).children(
                         (first..first + columns).map(|row| match this.tab().entry_at(row) {
                             Some(entry) => grid_tile(this, row, entry, &frame, cx),
-                            // Same padding + border as a tile, or flex would hand the real tiles the difference.
-                            None => div().flex_1().min_w_0().p(px(8.)).border_1().border_color(gpui::transparent_black()).into_any_element(),
+                            // Same padding as a tile, or flex would hand the real tiles the difference.
+                            None => div().flex_1().min_w_0().px(px(8.)).into_any_element(),
                         }),
                     )
                 })
@@ -608,68 +634,62 @@ fn grid_body(app: &mut FmApp, cx: &mut Context<FmApp>) -> AnyElement {
     )
     .track_scroll(app.files.grid_scroll.clone())
     .size_full()
-    .pt(px(GRID_PAD))
-    .pb(px(GRID_PAD - GRID_GAP))
+    .pt(px(GRID_TOP))
     .into_any_element()
 }
 
-// ── selection bar (SPEC §6) ───────────────────────────────────────────────────
+// ── selection bar ─────────────────────────────────────────────────────────────
 
+/// Between the header and the column names while several are selected.
 fn selection_bar(app: &FmApp, cx: &mut Context<FmApp>) -> AnyElement {
     let t = theme(cx).clone();
     let tab = app.tab();
-    let action_button = |id: &'static str, ic: Icon, action: fn() -> Box<dyn gpui::Action>, cx: &mut Context<FmApp>| {
-        ui::icon_button_sized(id, ic, 32., 14., cx).on_click(cx.listener(move |this, _, window, cx| {
+    let size = tab.selected_files_size().map(fs_model::format_size).unwrap_or_default();
+    let act = |id: &'static str, text: &'static str, f: fn(&mut FmApp, &mut Window, &mut Context<FmApp>), cx: &mut Context<FmApp>| {
+        ui::button_small(id, text, ButtonKind::Secondary, cx).on_click(cx.listener(move |this, _, window, cx| {
+            cx.stop_propagation();
             this.focus_list(window);
-            window.dispatch_action(action(), cx);
+            f(this, window, cx);
         }))
     };
     div()
         .id("selection-bar")
-        .absolute()
-        .left(px(12.))
-        .right(px(12.))
-        .bottom(px(12.))
-        .h(px(40.))
+        .h(px(SELECTION_BAR_H))
+        .flex_none()
         .flex()
         .items_center()
-        .gap(px(12.))
-        .px(px(12.))
-        .bg(t.surface)
-        .border_1()
-        .border_color(t.accent)
-        .rounded(t.radius_control)
-        .occlude()
-        .child(ui::mono(format!("{} selected", tab.selected.len()), cx).flex_none().text_color(t.accent))
-        .child(ui::mono(tab.selected_files_size().map(fs_model::format_size).unwrap_or_default(), cx).flex_none().text_color(t.fg_muted))
-        .child(div().flex_1())
+        .gap(px(8.))
+        .pl(px(PAD_L))
+        .pr(px(PAD_R))
+        .border_t_1()
+        .border_b_1()
+        .border_color(t.line)
+        // A click beside the buttons is not a click on empty space.
+        .on_click(|_, _, cx| cx.stop_propagation())
         .child(
             div()
-                .flex()
-                .items_center()
-                .child(action_button("selection-copy", Icon::Copy, || Box::new(actions::Copy), cx))
-                .child(action_button("selection-move", Icon::Move, || Box::new(actions::Cut), cx))
-                .child(action_button("selection-trash", Icon::Trash, || Box::new(actions::Trash), cx)),
+                .flex_none()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(t.fg_strong)
+                .child(format!("{} selected", tab.selected.len())),
         )
-        .child(ui::button("selection-invert", "Invert", ButtonKind::Ghost, cx).on_click(cx.listener(
-            |this, _, window, cx| {
-                this.focus_list(window);
-                window.dispatch_action(Box::new(actions::InvertSelection), cx);
-            },
-        )))
-        .child(ui::icon_button_sized("selection-clear", Icon::Close, 32., 14., cx).on_click(cx.listener(
-            |this, _, window, cx| {
-                this.focus_list(window);
-                this.clear_selection(cx);
-            },
-        )))
+        .child(ui::small(size, cx).flex_1().min_w_0().truncate())
+        .child(act("selection-copy", "Copy", |_, window, cx| window.dispatch_action(Box::new(actions::Copy), cx), cx))
+        // Packs next to the files: in a tag view they can come from different folders.
+        .when(overlays::can_compress(app) && !app.in_tag_view(), |d| {
+            let compress = |this: &mut FmApp, _: &mut Window, cx: &mut Context<FmApp>| {
+                overlays::compress(this, this.tab().targets(), cx)
+            };
+            d.child(act("selection-compress", "Compress", compress, cx))
+        })
+        .child(act("selection-trash", "Trash", |_, window, cx| window.dispatch_action(Box::new(actions::Trash), cx), cx))
         .into_any_element()
 }
 
 // ── root ──────────────────────────────────────────────────────────────────────
 
 enum Body {
-    Skeleton,
+    Loading,
     Error,
     Empty,
     NoMatches,
@@ -713,7 +733,7 @@ pub fn render(app: &mut FmApp, window: &mut Window, cx: &mut Context<FmApp>) -> 
     let tab = app.tab();
     let body = match &tab.load {
         LoadState::Error(_) => Body::Error,
-        LoadState::Loading if tab.entries.is_empty() => Body::Skeleton,
+        LoadState::Loading if tab.entries.is_empty() => Body::Loading,
         _ if !tab.visible.is_empty() => match app.view_mode {
             ViewMode::List => Body::List,
             ViewMode::Grid => Body::Grid,
@@ -724,13 +744,15 @@ pub fn render(app: &mut FmApp, window: &mut Window, cx: &mut Context<FmApp>) -> 
     if !matches!(body, Body::Grid) {
         app.files.grid_seen = None;
     }
-    let show_header = app.view_mode == ViewMode::List && matches!(body, Body::List | Body::Skeleton);
+    let show_header = matches!(body, Body::List);
     // A tag view has no folder to create in, paste into or drop onto.
-    let browsable = !matches!(body, Body::Error | Body::Skeleton) && !app.in_tag_view();
-    let show_selection_bar = !app.tab().selected.is_empty() && matches!(body, Body::List | Body::Grid);
+    let browsable = !matches!(body, Body::Error | Body::Loading) && !app.in_tag_view();
+    // Not under a rubber band: the bar would push the rows away from it.
+    let show_selection_bar =
+        !app.tab().selected.is_empty() && matches!(body, Body::List | Body::Grid) && !marquee::is_active(app);
 
     let body = match body {
-        Body::Skeleton => states::skeleton(cx),
+        Body::Loading => states::loading(app, cx),
         Body::Error => match app.tab().load.clone() {
             LoadState::Error(err) => states::error(app, &err, cx),
             _ => states::empty(app, cx),
@@ -781,9 +803,9 @@ pub fn render(app: &mut FmApp, window: &mut Window, cx: &mut Context<FmApp>) -> 
                 dnd::drop_into(this, payload, dest, window, cx);
             }))
         })
+        .when(show_selection_bar, |d| d.child(selection_bar(app, cx)))
         .when(show_header, |d| d.child(list_header(app, cx)))
         .child(div().flex_1().min_h_0().child(body))
         .children(marquee::overlay(app, window, cx))
-        .when(show_selection_bar, |d| d.child(selection_bar(app, cx)))
         .into_any_element()
 }

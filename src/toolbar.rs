@@ -119,7 +119,6 @@ pub fn render(app: &mut FmApp, window: &mut Window, cx: &mut Context<FmApp>) -> 
     }
     app.toolbar.sort.dismissed_by_mouse = false;
 
-    let t = theme(cx).clone();
     let back = nav_button("nav-back", Icon::ChevronLeft, app.can_go_back(), cx)
         .on_click(cx.listener(|app, _, _, cx| app.go_back(cx)));
     let forward = nav_button("nav-forward", Icon::ChevronRight, app.can_go_forward(), cx)
@@ -136,8 +135,6 @@ pub fn render(app: &mut FmApp, window: &mut Window, cx: &mut Context<FmApp>) -> 
         .items_center()
         .gap(px(8.))
         .px(px(12.))
-        .border_b_1()
-        .border_color(t.line)
         // A narrow column keeps what has no key of its own in sight.
         .when(!narrow, |d| d.child(back).child(forward))
         .child(path::render(app, window, cx))

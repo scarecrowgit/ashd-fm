@@ -35,11 +35,22 @@ impl GitStatus {
     }
 
     pub fn color(self, t: &Theme) -> Hsla {
+        let [_, blue, teal, amber, coral] = t.spectrum;
         match self {
-            GitStatus::Modified => t.warn,
-            GitStatus::Untracked => t.info,
-            GitStatus::Added => t.ok,
-            GitStatus::Deleted => t.err,
+            GitStatus::Modified => blue,
+            GitStatus::Untracked => amber,
+            GitStatus::Added => teal,
+            GitStatus::Deleted => coral,
+        }
+    }
+
+    /// The letter in a word, for its tooltip.
+    pub fn word(self) -> &'static str {
+        match self {
+            GitStatus::Modified => "Changed",
+            GitStatus::Untracked => "New",
+            GitStatus::Added => "Added",
+            GitStatus::Deleted => "Something in it was deleted",
         }
     }
 }

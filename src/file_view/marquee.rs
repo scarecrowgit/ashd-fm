@@ -17,7 +17,7 @@ use gpui::{
     canvas, div, point, prelude::*, px,
 };
 
-use super::{GRID_GAP, GRID_PAD, TILE_H};
+use super::{GRID_GAP, GRID_PAD, GRID_TOP, TILE_H};
 use crate::{
     app::{FmApp, ViewMode},
     theme::{self, theme},
@@ -186,7 +186,7 @@ fn hits(app: &FmApp, band: &Band) -> Vec<usize> {
             let rows = count.div_ceil(columns);
             let mut out = Vec::new();
             for grid_row in 0..rows {
-                let top = GRID_PAD + grid_row as f32 * pitch;
+                let top = GRID_TOP + grid_row as f32 * pitch;
                 if top + TILE_H < y0 || top > y1 {
                     continue;
                 }
@@ -270,9 +270,9 @@ pub fn overlay(app: &FmApp, _window: &Window, cx: &Context<FmApp>) -> Option<Any
             .top(top)
             .w(w)
             .h(h)
-            .bg(alpha(t.accent, 0.12))
+            .bg(alpha(t.fg_strong, 0.06))
             .border_1()
-            .border_color(alpha(t.accent, 0.7))
+            .border_color(t.line_strong)
             .into_any_element(),
     )
 }

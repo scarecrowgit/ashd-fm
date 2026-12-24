@@ -559,18 +559,6 @@ fn scan_mounts() -> Vec<Mount> {
     mounts
 }
 
-/// `812M`, `9.4G`, `27G`, `1.8T` — one decimal below 10, none above.
-fn short_size(bytes: u64) -> String {
-    const UNITS: [&str; 5] = ["B", "K", "M", "G", "T"];
-    let mut v = bytes as f64;
-    let mut u = 0;
-    while v >= 1024. && u < UNITS.len() - 1 {
-        v /= 1024.;
-        u += 1;
-    }
-    if v >= 9.95 || u == 0 { format!("{v:.0}{}", UNITS[u]) } else { format!("{v:.1}{}", UNITS[u]) }
-}
-
 // ── pinned folders & tags (persistence) ────────────────────────────────────────────
 
 fn config_home() -> PathBuf {
@@ -724,7 +712,7 @@ fn group_header(text: &'static str, cx: &Context<FmApp>) -> Div {
 /// Name over a line lit as far as the drive is full, and the free space on the right.
 fn device(ix: usize, m: &Mount, active: bool, t: &Theme, cx: &mut Context<FmApp>) -> Stateful<Div> {
     let used = if m.total == 0 { 0. } else { m.used as f32 / m.total as f32 };
-    let free = ui::num(short_size(m.free), cx).flex_none();
+    let free = ui::num(fs_model::format_size(m.free), cx).flex_none();
     let meta = if m.removable {
         // Ejecting takes the place of the number while the pointer is on the row.
         let (dev, hover_bg) = (m.device.clone(), t.line);
@@ -793,15 +781,6 @@ impl Render for PinGhost {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let muted = theme(cx).fg_muted;
         ui::tip(cx).child(icon(Icon::Pin, 16.).text_color(muted)).child(self.0.clone())
-    }
-}
-
-/// Tooltip with the full path of a pinned folder.
-struct PathTip(SharedString);
-
-impl Render for PathTip {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        ui::tip(cx).child(self.0.clone())
     }
 }
 
@@ -929,7 +908,7 @@ pub fn render(app: &mut FmApp, width: f32, cx: &mut Context<FmApp>) -> AnyElemen
                 .on_drag(PinDrag(drag_path), move |_, _, _, cx| cx.new(|_| PinGhost(label.clone())))
                 .drag_over::<PinDrag>(move |s, _, _, _| s.bg(over))
                 .on_drop(cx.listener(move |this, drag: &PinDrag, _, cx| move_pin(this, &drag.0, ix, cx)))
-                .when(!menu_open, |el| el.tooltip(move |_, cx| cx.new(|_| PathTip(tip.clone())).into()));
+                .when(!menu_open, |el| el.tooltip(move |_, cx| cx.new(|_| ui::TextTip(tip.clone())).into()));
             pinned.push(el.into_any_element());
         }
         // After the pins, so that they stay where they were when the drag began.

@@ -15,7 +15,8 @@ NixOS, no global Rust: everything runs through the shell.
 `vendor/xattr` + `[patch.crates-io]` exist only to fix a libc incompatibility in a gpui
 dependency — leave them alone.
 
-`vendor/gpui` is gpui 0.2.2 with one addition, every change marked `ashd-fm patch`:
+`vendor/gpui` is gpui 0.2.2 with two changes, each marked `ashd-fm patch`. The first: text in a
+shrinking flex item gets its ellipsis (`src/elements/text.rs`). The second:
 `Window::start_external_drag(&[PathBuf])` (+ `is_external_drag_active`) hands the pointer drag
 in progress to the Wayland compositor as a `text/uri-list` drag source (Copy action), so
 files can be dropped into other applications. `file_view/dnd.rs::drag_move_window` calls it

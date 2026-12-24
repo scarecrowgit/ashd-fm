@@ -1,13 +1,15 @@
 //! Drag & drop (SPEC §6): the ghost chip, drop targets, spring-open.
 
 use std::{
+    cell::RefCell,
     path::{Path, PathBuf},
+    rc::Rc,
     sync::{Arc, OnceLock},
     time::Duration,
 };
 
 use gpui::{
-    Animation, AnimationExt, AnyElement, App, Context, DragMoveEvent, ExternalDragIcon, FontWeight, Hsla, Modifiers, Pixels,
+    Animation, AnimationExt, AnyElement, App, Context, DragMoveEvent, ExternalDragIcon, Hsla, Modifiers, Pixels,
     Point, Rgba, SharedString, Window, div, prelude::*, px,
 };
 use resvg::{tiny_skia, usvg};
@@ -15,10 +17,10 @@ use resvg::{tiny_skia, usvg};
 use crate::{
     app::FmApp,
     assets::Assets,
-    icons::{Icon, icon},
+    icons::Icon,
     ops::{self, TransferKind},
     theme::{Theme, theme},
-    ui::alpha,
+    ui::{alpha, keycap, tip},
 };
 
 /// A drag hovering a folder this long navigates into it.
@@ -28,6 +30,8 @@ const SPRING_OPEN_MS: u64 = 600;
 #[derive(Clone)]
 pub struct DragPayload {
     pub paths: Arc<Vec<PathBuf>>,
+    /// Whether a folder is among them (they are "items" then, not "files").
+    pub folders: bool,
     pub icon: Icon,
     /// The dragged row's image, if it gets a thumbnail (grid rules: an image of sane size).
     pub image: Option<PathBuf>,
@@ -79,10 +83,22 @@ fn decode_thumbnail(path: &Path, side: u32) -> Option<Thumb> {
 
 #[derive(Default)]
 pub struct DropState {
-    /// Folder under the drag (drawn with the dashed outline).
+    /// Folder under the drag (drawn with the lit rim).
     pub target: Option<PathBuf>,
     /// Bumped whenever `target` changes; identifies the spring-open timer and its animation.
     pub generation: usize,
+    /// Name of `target`, for the chip at the pointer: that is a view of its own.
+    pub name: DropName,
+}
+
+pub type DropName = Rc<RefCell<Option<SharedString>>>;
+
+impl DropState {
+    pub fn set(&mut self, target: Option<PathBuf>) {
+        *self.name.borrow_mut() = target.as_deref().map(|path| crate::fs_model::short_name(path).into());
+        self.target = target;
+        self.generation += 1;
+    }
 }
 
 /// ctrl → copy, alt → link, otherwise move.
@@ -101,59 +117,48 @@ pub fn can_drop(sources: &[PathBuf], dest: &Path) -> bool {
     !sources.is_empty() && sources.iter().all(|src| !dest.starts_with(src))
 }
 
-/// The chip that follows the pointer.
+/// The chip that follows the pointer: `Move  4 files to packages  [Ctrl] copy`.
 pub struct DragGhost {
     label: SharedString,
-    icon: Icon,
-    badge: &'static str,
+    target: DropName,
     /// Pointer position inside the dragged row; the chip is drawn next to the pointer.
     offset: Point<Pixels>,
 }
 
 impl DragGhost {
-    pub fn new(payload: &DragPayload, offset: Point<Pixels>, modifiers: Modifiers) -> Self {
+    pub fn new(payload: &DragPayload, target: DropName, offset: Point<Pixels>) -> Self {
         let label = match payload.paths.as_slice() {
-            [one] => one.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| one.display().to_string()),
-            many => format!("{} files", many.len()),
+            [one] => ops::name_of(one),
+            many => ops::plural(many.len() as u64, if payload.folders { "item" } else { "file" }),
         };
-        let badge = match kind_for(modifiers) {
-            TransferKind::Copy => "COPY",
-            TransferKind::Link => "LINK",
-            TransferKind::Move => "MOVE",
-        };
-        DragGhost { label: label.into(), icon: payload.icon, badge, offset }
+        DragGhost { label: label.into(), target, offset }
     }
 }
 
 impl Render for DragGhost {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = theme(cx);
+        let kind = kind_for(window.modifiers());
+        let verb = match kind {
+            TransferKind::Copy => "Copy",
+            TransferKind::Link => "Link",
+            TransferKind::Move => "Move",
+        };
+        let target = self.target.borrow().clone();
         div().pl(self.offset.x + px(14.)).pt(self.offset.y + px(8.)).child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(8.))
-                .py(px(6.))
-                .px(px(10.))
-                .bg(t.surface)
-                .border_1()
-                .border_color(t.line)
-                .font_family(t.font_mono.clone())
-                .child(icon(self.icon, 14.).text_color(t.fg))
-                .child(div().max_w(px(240.)).truncate().text_size(px(11.5)).text_color(t.fg).child(self.label.clone()))
+            tip(cx)
+                .child(div().font_family(t.font_mono.clone()).child(verb))
                 .child(
                     div()
-                        .h(px(18.))
-                        .px(px(6.))
                         .flex()
-                        .items_center()
-                        .bg(t.accent)
-                        .text_color(t.on_accent)
-                        .text_size(px(10.))
-                        .font_weight(FontWeight::MEDIUM)
-                        .child(self.badge),
+                        .child(div().max_w(px(240.)).truncate().child(self.label.clone()))
+                        .when_some(target, |d, name| {
+                            d.child(div().max_w(px(240.)).truncate().child(format!("\u{a0}to {name}")))
+                        }),
                 )
-                .child(div().text_size(px(9.5)).text_color(t.fg_muted).child("CTRL COPY · ALT LINK")),
+                .when(kind == TransferKind::Move, |d| {
+                    d.child(keycap("Ctrl", cx)).child(div().text_color(t.fg_subtle).child("copy"))
+                }),
         )
     }
 }
@@ -165,8 +170,7 @@ pub fn hover(app: &mut FmApp, path: &Path, inside: bool, droppable: bool, cx: &m
         if is_target {
             return;
         }
-        app.files.drop.target = Some(path.to_path_buf());
-        app.files.drop.generation += 1;
+        app.files.drop.set(Some(path.to_path_buf()));
         let (generation, path) = (app.files.drop.generation, path.to_path_buf());
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(Duration::from_millis(SPRING_OPEN_MS)).await;
@@ -174,7 +178,7 @@ pub fn hover(app: &mut FmApp, path: &Path, inside: bool, droppable: bool, cx: &m
                 let still_hovering =
                     app.files.drop.generation == generation && app.files.drop.target.as_deref() == Some(path.as_path());
                 if still_hovering && cx.has_active_drag() {
-                    app.files.drop.target = None;
+                    app.files.drop.set(None);
                     app.navigate(path, cx);
                 }
             })
@@ -183,8 +187,7 @@ pub fn hover(app: &mut FmApp, path: &Path, inside: bool, droppable: bool, cx: &m
         .detach();
         cx.notify();
     } else if is_target {
-        app.files.drop.target = None;
-        app.files.drop.generation += 1;
+        app.files.drop.set(None);
         cx.notify();
     }
 }
@@ -207,8 +210,7 @@ pub fn drag_move_window(app: &mut FmApp, ev: &DragMoveEvent<DragPayload>, window
     }
     // From here the compositor owns the gesture; the button release goes to the drop target.
     cx.stop_active_drag(window);
-    app.files.drop.target = None;
-    app.files.drop.generation += 1;
+    app.files.drop.set(None);
     app.files.marquee.press_on_handle = false;
     cx.notify();
 }
@@ -295,7 +297,7 @@ fn hex(color: Hsla) -> String {
     format!("#{:02x}{:02x}{:02x}", byte(c.r), byte(c.g), byte(c.b))
 }
 
-/// The number of dragged files on an accent chip (like the in-window ghost's MOVE badge).
+/// The number of dragged files on an accent chip .
 /// resvg is built without text support, so the digits are drawn as stroked paths.
 struct CountBadge {
     text: String,
@@ -374,8 +376,7 @@ fn to_drag_icon(pixmap: tiny_skia::Pixmap, scale: u32) -> ExternalDragIcon {
 
 /// The payload was released over the folder `dest`.
 pub fn drop_into(app: &mut FmApp, payload: &DragPayload, dest: PathBuf, window: &mut Window, cx: &mut Context<FmApp>) {
-    app.files.drop.target = None;
-    app.files.drop.generation += 1;
+    app.files.drop.set(None);
     cx.notify();
     if crate::fs_model::tag_of(&dest).is_some() || !can_drop(&payload.paths, &dest) {
         return;
@@ -388,26 +389,23 @@ pub fn drop_into(app: &mut FmApp, payload: &DragPayload, dest: PathBuf, window: 
     ops::start_transfer(app, sources, dest, kind_for(window.modifiers()), cx);
 }
 
-/// Outline of the drop target: 1px dashed accent, plus the 18% accent tint that swells in
-/// just before the folder springs open. `inset` is the parent's border width on each side
-/// (left, top/right/bottom) so the outline sits on the parent's outer edge.
-pub fn outline(t: &Theme, generation: usize, left_inset: f32, inset: f32) -> AnyElement {
-    let accent = t.accent;
+/// Lit rim of the drop target, `radius` its corners; a faint light swells in just before the
+/// folder springs open.
+pub fn outline(t: &Theme, generation: usize, radius: f32) -> AnyElement {
+    let light = t.fg_strong;
     div()
         .absolute()
-        .left(px(-left_inset))
-        .top(px(-inset))
-        .right(px(-inset))
-        .bottom(px(-inset))
+        .inset_0()
+        .rounded(px(radius))
         .border_1()
-        .border_dashed()
-        .border_color(accent)
+        .border_color(alpha(light, 0.35))
+        .child(div().absolute().top(px(-1.)).left(px(radius * 0.7)).right(px(radius * 0.7)).h(px(1.)).bg(light))
         .with_animation(
             ("spring-open", generation),
             Animation::new(Duration::from_millis(SPRING_OPEN_MS)),
             move |el, delta| {
                 let swell = ((delta - 0.5) / 0.4).clamp(0., 1.);
-                el.bg(alpha(accent, 0.18 * swell * swell * (3. - 2. * swell)))
+                el.bg(alpha(light, 0.1 * swell * swell * (3. - 2. * swell)))
             },
         )
         .into_any_element()
@@ -424,7 +422,7 @@ mod tests {
         if image {
             let _ = thumb.set(Some(Thumb { side: 64, rgba: vec![255; 64 * 64 * 4] }));
         }
-        DragPayload { paths: Arc::new(paths), icon: Icon::File, image: None, thumb }
+        DragPayload { paths: Arc::new(paths), folders: false, icon: Icon::File, image: None, thumb }
     }
 
     #[test]

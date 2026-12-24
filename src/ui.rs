@@ -1,7 +1,7 @@
 //! Small shared building blocks. Everything reads the theme global; nothing owns state.
 
 use gpui::{
-    App, Div, ElementId, FontWeight, Hsla, SharedString, Stateful, div, linear_color_stop, linear_gradient, prelude::*,
+    App, Context, Div, ElementId, FontWeight, Hsla, Render, SharedString, Stateful, Window, div, linear_color_stop, linear_gradient, prelude::*,
     px, relative,
 };
 
@@ -303,6 +303,15 @@ pub fn tip(cx: &App) -> Div {
         .line_height(px(19.))
         .text_color(t.fg_strong)
         .whitespace_nowrap()
+}
+
+/// Tooltip with one line of text: `.tooltip(|_, cx| cx.new(|_| TextTip("…".into())).into())`.
+pub struct TextTip(pub SharedString);
+
+impl Render for TextTip {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        tip(cx).child(self.0.clone())
+    }
 }
 
 /// 1px horizontal divider.

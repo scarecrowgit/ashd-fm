@@ -1,27 +1,22 @@
-//! The states of SPEC §6 that replace the list / grid body: loading skeleton, empty folder,
-//! no filter matches, permission denied, folder / device unavailable.
+//! What replaces the list / grid when there are no rows: loading, empty folder, no filter
+//! matches, permission denied, folder / drive gone.
 
-use std::{path::Path, time::Duration};
+use std::{path::Path, sync::atomic::Ordering, time::Duration};
 
 use gpui::{
-    Animation, AnimationElement, AnimationExt, AnyElement, Context, ElementId, FontWeight, SharedString,
-    Styled, div, prelude::*, px,
+    Animation, AnimationElement, AnimationExt, AnyElement, Context, ElementId, Hsla, SharedString, Styled, Window, div,
+    linear_color_stop, linear_gradient, prelude::*, px, relative,
 };
 
 use crate::{
     actions,
     app::FmApp,
     fs_model::{self, DirError},
-    icons::{Icon, icon},
-    theme::{self, cubic_bezier, theme},
-    ui::{ButtonKind, button, keycap},
+    theme::{cubic_bezier, theme},
+    ui::{self, ButtonKind, alpha, button},
 };
 
-/// Bar widths of the skeleton rows (prototype/states.html), repeated.
-const SKELETON_WIDTHS: [f32; 7] = [140., 90., 180., 120., 160., 100., 130.];
-const SKELETON_ROWS: usize = 14;
-
-/// Skeleton pulse (SPEC §6/§9): opacity .35 ↔ .8 over 1.4 s ease-in-out, `index` × 80 ms stagger.
+/// Placeholder pulse: opacity .35 ↔ .8 over 1.4 s ease-in-out, `index` × 80 ms stagger.
 pub fn pulse<E>(el: E, id: impl Into<ElementId>, index: usize) -> AnimationElement<E>
 where
     E: Styled + IntoElement + 'static,
@@ -34,129 +29,150 @@ where
     })
 }
 
-/// Loading: rows of a 13px square + a bar, aligned with the list's icon and name columns.
-pub fn skeleton(cx: &mut Context<FmApp>) -> AnyElement {
-    let line = theme(cx).line;
+/// A folder that reads faster than this never shows the loading line.
+const LOADING_DELAY: Duration = Duration::from_millis(150);
+
+/// Loading: light in five colours runs along the line under the header, and the words below
+/// say how much there is to read.
+pub fn loading(app: &FmApp, cx: &mut Context<FmApp>) -> AnyElement {
+    let t = theme(cx).clone();
+    let tab = app.tab();
+    let shown = tab.loading_since.elapsed() >= LOADING_DELAY;
+    let text = match tab.found.load(Ordering::Relaxed) {
+        0 => "Reading…".to_string(),
+        n => format!("Reading {} {}…", fs_model::format_count(n), if n == 1 { "item" } else { "items" }),
+    };
+    let ends = [t.spectrum[0], t.spectrum[4]].map(|c| alpha(c, 0.));
+    let stops: Vec<Hsla> = [ends[0]].into_iter().chain(t.spectrum).chain([ends[1]]).collect();
+    let (subtle, strong) = (t.fg_subtle, t.fg_strong);
+    let line = div().relative().h(px(1.)).w_full().overflow_hidden().with_animation(
+        "loading-line",
+        Animation::new(Duration::from_millis(1600)).repeat(),
+        move |el, delta| {
+            // The band is two widths long and moves by its own length, so it has no seam.
+            // GPUI gradients have two stops: one piece per pair of colours.
+            let pieces = stops.len() - 1;
+            let piece = 2. / pieces as f32;
+            el.children((0..2 * pieces).map(|ix| {
+                let start = 2. * delta - 3. + ix as f32 * piece;
+                div().absolute().top_0().bottom_0().left(relative(start)).w(relative(piece)).bg(linear_gradient(
+                    90.,
+                    linear_color_stop(stops[ix % pieces], 0.),
+                    linear_color_stop(stops[ix % pieces + 1], 1.),
+                ))
+            }))
+        },
+    );
+    let words = div().flex().with_animation(
+        "loading-words",
+        Animation::new(Duration::from_millis(1800)).repeat(),
+        move |el, delta| {
+            // The same light on the letters: brightest at the middle, gone a fifth away.
+            el.children(text.chars().enumerate().map(|(n, ch)| {
+                let x = n as f32 * 0.012;
+                let distance = [2. * delta - 1., 2. * delta + 1.]
+                    .map(|start| ((x - start) / 2. - 0.5).abs())
+                    .into_iter()
+                    .fold(f32::MAX, f32::min);
+                let light = (1. - distance / 0.2).clamp(0., 1.);
+                let color = Hsla { l: subtle.l + (strong.l - subtle.l) * light, ..subtle };
+                div().text_color(color).child(if ch == ' ' { '\u{a0}'.to_string() } else { ch.to_string() })
+            }))
+        },
+    );
     div()
         .size_full()
+        .px(px(24.))
         .overflow_hidden()
-        .children((0..SKELETON_ROWS).map(|ix| {
-            let row = div()
-                .h(px(theme::ROW_H))
-                .pl(px(16.))
-                .flex()
-                .items_center()
-                .gap(px(12.))
-                .child(div().w(px(22.)).flex_none().child(div().size(px(13.)).bg(line)))
-                .child(div().h(px(7.)).w(px(SKELETON_WIDTHS[ix % SKELETON_WIDTHS.len()])).bg(line));
-            pulse(row, ("skeleton", ix), ix)
+        // The animations keep asking for frames, so this turns visible by itself.
+        .when(!shown, |d| d.opacity(0.))
+        .child(line)
+        .child(div().mt(px(18.)).child(words))
+        .into_any_element()
+}
+
+/// Title, a sentence and buttons, on the left: shared by every empty / error state.
+fn block(title: impl Into<SharedString>, body: impl Into<SharedString>, buttons: Vec<AnyElement>, cx: &Context<FmApp>) -> AnyElement {
+    div()
+        .w_full()
+        .max_w(px(460.))
+        .px(px(24.))
+        .py(px(76.))
+        .child(ui::title(title, cx))
+        .child(div().mt(px(8.)).mb(px(22.)).text_color(theme(cx).fg_muted).child(body.into()))
+        .child(div().flex().flex_wrap().gap(px(8.)).children(buttons))
+        .into_any_element()
+}
+
+/// A button that gives the keyboard back to the list and does `f`.
+fn act(
+    id: &'static str,
+    text: &'static str,
+    kind: ButtonKind,
+    f: impl Fn(&mut FmApp, &mut Window, &mut Context<FmApp>) + 'static,
+    cx: &mut Context<FmApp>,
+) -> AnyElement {
+    button(id, text, kind, cx)
+        .on_click(cx.listener(move |this, _, window, cx| {
+            cx.stop_propagation();
+            this.focus_list(window);
+            f(this, window, cx);
         }))
         .into_any_element()
-}
-
-/// Centred icon · title · body · buttons block shared by every empty / error state.
-fn block(ic: Icon, title: impl Into<SharedString>, body: AnyElement, buttons: Vec<AnyElement>, cx: &Context<FmApp>) -> AnyElement {
-    let t = theme(cx);
-    div()
-        .size_full()
-        .flex()
-        .flex_col()
-        .items_center()
-        .justify_center()
-        .gap(px(12.))
-        .p(px(24.))
-        .overflow_hidden()
-        .child(icon(ic, 22.).text_color(t.fg_muted))
-        .child(
-            div()
-                .max_w(px(440.))
-                .font_family(t.font_sans.clone())
-                .text_size(px(14.))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(t.fg)
-                .text_center()
-                .child(title.into()),
-        )
-        .child(
-            div()
-                .max_w(px(280.))
-                .font_family(t.font_sans.clone())
-                .text_size(px(12.5))
-                .line_height(px(19.))
-                .text_color(t.fg_muted)
-                .text_center()
-                .child(body),
-        )
-        .child(div().flex().gap(px(6.)).children(buttons))
-        .into_any_element()
-}
-
-fn text(s: impl Into<SharedString>) -> AnyElement {
-    div().child(s.into()).into_any_element()
 }
 
 /// Ready, nothing to show and no filter.
 pub fn empty(app: &FmApp, cx: &mut Context<FmApp>) -> AnyElement {
     if let Some(tag) = fs_model::tag_of(app.cwd()) {
-        let body = "Tag items from their right-click menu, or drop files on the tag in the sidebar.";
-        return block(Icon::Tag, format!("Nothing tagged {tag}"), text(body), Vec::new(), cx);
+        let title = format!("Nothing is {}", fs_model::tag_label(tag));
+        let body = "Add the tag from a file's menu, or drop files on it in the sidebar.";
+        return block(title, body, Vec::new(), cx);
     }
-    let hidden = app.tab().entries.len();
-    let body = if hidden > 0 {
-        let noun = if hidden == 1 { "item" } else { "items" };
-        format!("{hidden} hidden {noun} here. Press . to show hidden files.")
-    } else {
-        "Drop files here or create a new one.".to_string()
+    let new_file = |kind, cx: &mut Context<FmApp>| {
+        act("state-new-file", "New file", kind, |_, window, cx| window.dispatch_action(Box::new(actions::NewFile), cx), cx)
     };
-    let buttons = vec![
-        button("state-new-file", "New file", ButtonKind::Secondary, cx)
-            .on_click(cx.listener(|this, _, window, cx| {
-                this.focus_list(window);
-                window.dispatch_action(Box::new(actions::NewFile), cx);
-            }))
-            .into_any_element(),
-        button("state-new-folder", "New folder", ButtonKind::Ghost, cx)
-            .on_click(cx.listener(|this, _, window, cx| {
-                this.focus_list(window);
-                window.dispatch_action(Box::new(actions::NewFolder), cx);
-            }))
-            .into_any_element(),
-    ];
-    block(Icon::Folder, "Nothing here", text(body), buttons, cx)
+    let new_folder = |cx: &mut Context<FmApp>| {
+        let go = |_: &mut FmApp, window: &mut Window, cx: &mut Context<FmApp>| {
+            window.dispatch_action(Box::new(actions::NewFolder), cx)
+        };
+        act("state-new-folder", "New folder", ButtonKind::Secondary, go, cx)
+    };
+    let hidden = app.tab().entries.len();
+    if hidden > 0 {
+        let body = format!("{} not shown.", if hidden == 1 { "One item is".into() } else { format!("{hidden} items are") });
+        let show = act("state-show-hidden", "Show hidden files", ButtonKind::Primary, |this, _, cx| this.set_show_hidden(true, cx), cx);
+        let buttons = vec![show, new_file(ButtonKind::Secondary, cx), new_folder(cx)];
+        return block("Only hidden files here", body, buttons, cx);
+    }
+    let buttons = vec![new_file(ButtonKind::Primary, cx), new_folder(cx)];
+    block("Nothing here yet", "Drop files in, or make a new one.", buttons, cx)
 }
 
 /// Ready, entries exist but the filter matches none of them.
 pub fn no_matches(app: &FmApp, cx: &mut Context<FmApp>) -> AnyElement {
-    let title = format!("No matches for “{}”", app.tab().filter);
-    let body = div()
-        .flex()
-        .flex_col()
-        .items_center()
-        .gap(px(4.))
-        .child("The filter searches this folder.")
-        .child(div().flex().items_center().gap(px(6.)).child("Recursive search:").child(keycap("ctrl+/", cx)))
-        .into_any_element();
+    let title = format!("No file matches {}", app.tab().filter);
+    let clear = |kind, cx: &mut Context<FmApp>| {
+        let go = |this: &mut FmApp, _: &mut Window, cx: &mut Context<FmApp>| {
+            this.set_filter("", cx);
+            crate::toolbar::on_directory_changed(this, cx);
+        };
+        act("state-clear-filter", "Clear", kind, go, cx)
+    };
     if app.in_tag_view() {
-        return block(Icon::Search, title, text("The filter searches the items of this tag."), Vec::new(), cx);
+        return block(title, "The filter looks at the files with this tag only.", vec![clear(ButtonKind::Primary, cx)], cx);
     }
-    let buttons = vec![
-        button("state-search-recursive", "Search recursively", ButtonKind::Secondary, cx)
-            .on_click(cx.listener(|this, _, window, cx| {
-                this.focus_list(window);
-                window.dispatch_action(Box::new(actions::RecursiveSearch), cx);
-            }))
-            .into_any_element(),
-    ];
-    block(Icon::Search, title, body, buttons, cx)
+    let go = |_: &mut FmApp, window: &mut Window, cx: &mut Context<FmApp>| {
+        window.dispatch_action(Box::new(actions::RecursiveSearch), cx)
+    };
+    let search = act("state-search-recursive", "Search inside folders", ButtonKind::Primary, go, cx);
+    block(title, "The filter looks in this folder only.", vec![search, clear(ButtonKind::Secondary, cx)], cx)
 }
 
-fn back_button(kind: ButtonKind, cx: &mut Context<FmApp>) -> AnyElement {
-    button("state-back", "Back", kind, cx)
-        .on_click(cx.listener(|this, _, window, cx| {
-            this.focus_list(window);
-            if this.can_go_back() { this.go_back(cx) } else { this.go_parent(cx) }
-        }))
-        .into_any_element()
+fn back_button(cx: &mut Context<FmApp>) -> AnyElement {
+    let go = |this: &mut FmApp, _: &mut Window, cx: &mut Context<FmApp>| {
+        if this.can_go_back() { this.go_back(cx) } else { this.go_parent(cx) }
+    };
+    act("state-back", "Go back", ButtonKind::Secondary, go, cx)
 }
 
 /// "Open as root": a second fm window running as root through polkit (`pkexec`; the shell's
@@ -213,40 +229,25 @@ fn device_name(path: &Path) -> Option<String> {
 /// The directory could not be read.
 pub fn error(app: &FmApp, err: &DirError, cx: &mut Context<FmApp>) -> AnyElement {
     let path = app.cwd().to_path_buf();
-    if *err == DirError::PermissionDenied {
-        let title = format!("No access to {}", fs_model::display_path(&path));
-        let buttons = vec![
-            button("state-open-root", "Open as root", ButtonKind::Primary, cx)
-                .on_click(cx.listener({
-                    let path = path.clone();
-                    move |this, _, _, cx| open_as_root(this, path.clone(), cx)
-                }))
-                .into_any_element(),
-            back_button(ButtonKind::Secondary, cx),
-        ];
-        return block(Icon::Lock, title, text("This folder belongs to another user. Open as administrator?"), buttons, cx);
+    if let DirError::PermissionDenied { owner } = err {
+        let title = match owner {
+            Some(owner) => format!("This folder belongs to {owner}"),
+            None => "This folder is closed".to_string(),
+        };
+        let open = move |this: &mut FmApp, _: &mut Window, cx: &mut Context<FmApp>| open_as_root(this, path.clone(), cx);
+        let buttons = vec![act("state-open-root", "Open as administrator", ButtonKind::Primary, open, cx), back_button(cx)];
+        return block(title, "You can open it as administrator. It asks for your password.", buttons, cx);
     }
 
-    let retry = button("state-retry", "Retry", ButtonKind::Secondary, cx)
-        .on_click(cx.listener(|this, _, window, cx| {
-            this.focus_list(window);
-            this.reload(cx);
-        }))
-        .into_any_element();
-    let buttons = vec![retry, back_button(ButtonKind::Ghost, cx)];
-
+    let retry = act("state-retry", "Try again", ButtonKind::Primary, |this, _, cx| this.reload(cx), cx);
     if let Some(device) = device_name(&path) {
-        return block(
-            Icon::Disk,
-            format!("{device} disconnected"),
-            text("The drive was removed mid-read. The pending operation was saved."),
-            buttons,
-            cx,
-        );
+        let home = |this: &mut FmApp, _: &mut Window, cx: &mut Context<FmApp>| this.navigate(fs_model::home_dir(), cx);
+        let buttons = vec![retry, act("state-home", "Go home", ButtonKind::Secondary, home, cx)];
+        return block(format!("{device} was unplugged"), "Plug the drive back in to see its files.", buttons, cx);
     }
     let body = match err {
         DirError::Other(message) => message.clone(),
-        _ => "This folder was moved, deleted or is not reachable right now.".to_string(),
+        _ => "It was moved or deleted.".to_string(),
     };
-    block(Icon::Folder, format!("{} is unavailable", fs_model::short_name(&path)), text(body), buttons, cx)
+    block(format!("{} is not here", fs_model::short_name(&path)), body, vec![retry, back_button(cx)], cx)
 }
