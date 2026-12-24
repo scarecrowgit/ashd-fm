@@ -28,7 +28,7 @@ use crate::{
     ops::{self, Job, JobState, UndoOp},
     text_input::TextInput,
     theme::{self, ease_standard, theme},
-    ui::{alpha, icon_button_sized, keycap, link, title},
+    ui::{alpha, card_frame, icon_button_sized, keycap, link, lit_border, title},
 };
 
 actions!(
@@ -208,81 +208,13 @@ fn refocus(app: &FmApp, window: &mut Window) {
 /// do not reach the scrim's "click outside" handler.
 fn card(width: f32, content: Div, cx: &App) -> Div {
     let t = theme(cx);
-    card_frame(cx)
+    card_frame(t.radius_panel, cx)
         .w(px(width))
         .max_w(relative(0.94))
         .occlude()
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .child(content)
-        .child(lit_border(f32::from(t.radius_panel), cx))
-}
-
-/// Fill and corners of a card; its last child must be `lit_border`.
-fn card_frame(cx: &App) -> Div {
-    let t = theme(cx);
-    div()
-        .relative()
-        .bg(t.surface)
-        .border_1()
-        .border_color(gpui::transparent_black())
-        .rounded(t.radius_panel)
-        .text_color(t.fg)
-}
-
-/// Height over which the light on the top edge of a card fades out.
-const EDGE_FALL: f32 = 90.;
-
-/// The whole border of a card, its top edge lit: white along the top, fading down the sides. Add it
-/// as the last child of a `relative()` box with corners of `radius` px, a 1px border in
-/// `transparent_black()` (it keeps the room) and no `overflow_hidden()`:
-/// GPUI paints a box's own border over its children, so the visible one has to be a child.
-fn lit_border(radius: f32, cx: &App) -> Div {
-    let t = theme(cx);
-    let light = t.fg_strong;
-    let at = |y: f32| if y < 1. { light } else { alpha(light, 0.55 * (1. - (y - 2.).max(0.) / (EDGE_FALL - 2.))) };
-    // One colour per border, so the corners are cut into slices that get darker.
-    let cuts = [0., 1., 2., 4., 7., 10., radius.max(11.)];
-    let slices = cuts.windows(2).map(|cut| {
-        let (top, bottom) = (cut[0], cut[1]);
-        div().absolute().left_0().right_0().top(px(top)).h(px(bottom - top)).overflow_hidden().child(
-            div()
-                .absolute()
-                .left_0()
-                .right_0()
-                .top(px(-top))
-                // Corners are never rounder than half the height.
-                .h(px(radius * 2.))
-                .border_t_1()
-                .border_l_1()
-                .border_r_1()
-                .border_color(at((top + bottom - 1.) / 2.))
-                .rounded_t(px(radius)),
-        )
-    });
-    let side = || {
-        let from = cuts[cuts.len() - 1];
-        div().absolute().top(px(from)).h(px(EDGE_FALL - from)).w(px(1.)).bg(linear_gradient(
-            180.,
-            linear_color_stop(at(from), 0.),
-            linear_color_stop(alpha(light, 0.), 1.),
-        ))
-    };
-    let whole = || div().absolute().top(px(-1.)).left(px(-1.)).right(px(-1.)).bottom(px(-1.));
-    whole()
-        .child(div().size_full().border_1().border_color(t.frame).rounded(px(radius)))
-        // A card lower than the fall ends the light at its bottom corners.
-        .child(
-            div()
-                .absolute()
-                .top_0()
-                .left_0()
-                .right_0()
-                .bottom(px(radius))
-                .overflow_hidden()
-                .children(slices)
-                .child(side().left_0())
-                .child(side().right_0()),
-        )
+        .child(lit_border(t.radius_panel, cx))
 }
 
 /// A dialog that has just opened: the layer fades in while the card comes up by 8 px.
@@ -674,7 +606,7 @@ fn render_jobs(app: &FmApp, window: &Window, cx: &mut Context<FmApp>) -> Option<
 
     let width = JOBS_W.min(f32::from(window.viewport_size().width) - 2. * JOBS_LEFT);
     Some(
-        card_frame(cx)
+        card_frame(t.radius_panel, cx)
             .absolute()
             .left(px(JOBS_LEFT))
             .bottom(px(above_footer(app)))
@@ -692,7 +624,7 @@ fn render_jobs(app: &FmApp, window: &Window, cx: &mut Context<FmApp>) -> Option<
                     .child(ops::plural(count as u64, "job")),
             )
             .child(list)
-            .child(lit_border(f32::from(t.radius_panel), cx))
+            .child(lit_border(t.radius_panel, cx))
             .into_any_element(),
     )
 }

@@ -110,7 +110,7 @@ pub fn act_filter(app: &mut FmApp, _: &Filter, window: &mut Window, cx: &mut Con
 /// `ctrl+/` — search inside folders.
 pub fn act_recursive_search(app: &mut FmApp, _: &RecursiveSearch, window: &mut Window, cx: &mut Context<FmApp>) {
     if app.in_tag_view() {
-        return crate::overlays::toast(app, "Open a folder first · a tag has no folders inside", cx);
+        return crate::overlays::toast(app, "Open a folder first: a tag has no folders inside", cx);
     }
     search::enter_search(app, window, cx);
 }

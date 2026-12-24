@@ -211,15 +211,15 @@ fn open_as_root(app: &mut FmApp, path: std::path::PathBuf, cx: &mut Context<FmAp
     cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
     let mut child = match cmd.spawn() {
         Ok(child) => child,
-        Err(err) => return crate::overlays::toast_error(app, format!("Could not run pkexec · {err}"), cx),
+        Err(err) => return crate::overlays::toast_error(app, format!("Could not ask for the password: {err}"), cx),
     };
     // pkexec returns when the root window closes; 126/127 mean the request was refused.
     let wait = smol::unblock(move || child.wait());
     cx.spawn(async move |this, cx| {
         let status = wait.await;
         this.update(cx, |app, cx| match status.ok().and_then(|s| s.code()) {
-            Some(126) => crate::overlays::toast_error(app, "Authentication cancelled", cx),
-            Some(127) => crate::overlays::toast_error(app, "Not authorised to open as root", cx),
+            Some(126) => crate::overlays::toast_error(app, "Not opened: no password was given", cx),
+            Some(127) => crate::overlays::toast_error(app, "Not opened: you may not act as administrator", cx),
             _ => {}
         })
         .ok();

@@ -854,7 +854,7 @@ pub(super) fn compress(app: &mut FmApp, paths: Vec<PathBuf>, cx: &mut Context<Fm
                 }
                 Err(message) => toast_error(app, format!("Could not compress: {message}"), cx),
             }
-            if app.cwd() == parent {
+            if app.lists_many_folders() || app.cwd() == parent {
                 app.reload(cx);
             }
         })

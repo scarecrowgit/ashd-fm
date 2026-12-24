@@ -5,7 +5,7 @@
 //! when `git` is missing or the directory is not in a repository the state is simply empty.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -74,6 +74,8 @@ pub struct GitState {
     pub modified: usize,
     /// Status by absolute path. Directories carry the "strongest" status of their contents.
     pub statuses: HashMap<PathBuf, GitStatus>,
+    /// Folders git knows nothing in: it reports only the folder, not what is inside.
+    new_folders: HashSet<PathBuf>,
     /// Last few commits (newest first).
     pub commits: Vec<Commit>,
     /// Bumped per refresh; a result is applied only if it is still the newest request.
@@ -84,7 +86,10 @@ pub struct GitState {
 
 impl GitState {
     pub fn status_for(&self, path: &Path) -> Option<GitStatus> {
-        self.statuses.get(path).copied()
+        self.statuses.get(path).copied().or_else(|| {
+            let inside_new = !self.new_folders.is_empty() && path.ancestors().any(|dir| self.new_folders.contains(dir));
+            inside_new.then_some(GitStatus::Untracked)
+        })
     }
 }
 
@@ -126,6 +131,7 @@ pub fn refresh(app: &mut FmApp, cx: &mut Context<FmApp>) {
             git.behind = snapshot.behind;
             git.modified = snapshot.modified;
             git.statuses = snapshot.statuses;
+            git.new_folders = snapshot.new_folders;
             git.commits = snapshot.commits;
             cx.notify();
         })
@@ -144,6 +150,7 @@ struct Snapshot {
     behind: usize,
     modified: usize,
     statuses: HashMap<PathBuf, GitStatus>,
+    new_folders: HashSet<PathBuf>,
     commits: Vec<Commit>,
 }
 
@@ -236,6 +243,9 @@ fn parse_status(out: &[u8], root: &Path, snap: &mut Snapshot) {
         let Some(path) = path else { continue };
         snap.modified += 1;
         let abs = root.join(path.trim_end_matches('/'));
+        if kind == "?" && path.ends_with('/') {
+            snap.new_folders.insert(abs.clone());
+        }
         // Every ancestor up to and including the repo root shows the strongest status below it.
         for dir in abs.ancestors().skip(1) {
             merge(&mut snap.statuses, dir.to_path_buf(), status);

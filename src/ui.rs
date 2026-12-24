@@ -1,7 +1,7 @@
 //! Small shared building blocks. Everything reads the theme global; nothing owns state.
 
 use gpui::{
-    App, Context, Div, ElementId, FontWeight, Hsla, Render, SharedString, Stateful, Window, div, linear_color_stop, linear_gradient, prelude::*,
+    App, Context, Div, ElementId, FontWeight, Hsla, Pixels, Render, SharedString, Stateful, Window, div, linear_color_stop, linear_gradient, prelude::*,
     px, relative,
 };
 
@@ -243,45 +243,73 @@ pub fn share_fill(track: Div, fraction: f32, from: f32, cx: &App) -> Div {
     )
 }
 
-/// Height over which the lit top edge of a card fades out.
+/// Fill and corners of a card or popup with corners of `radius` px. Its last child must be
+/// [`lit_border`] with the same radius, and it must not be `overflow_hidden()`.
+pub fn card_frame(radius: Pixels, cx: &App) -> Div {
+    let t = theme(cx);
+    div()
+        .relative()
+        .bg(t.surface)
+        .border_1()
+        .border_color(gpui::transparent_black())
+        .rounded(radius)
+        .text_color(t.fg)
+}
+
+/// Height over which the light on the top edge of a card fades out.
 const EDGE_FALL: f32 = 90.;
 
-/// The lit top edge of a card or popup: white along the top, fading down the sides. Add it as
-/// the last child of a box with `border_1()` and corners of `radius` px, itself not
-/// `overflow_hidden()`; it covers the top of that border.
-pub fn lit_edge(radius: f32, cx: &App) -> Div {
-    let light = theme(cx).fg_strong;
-    let at = |y: f32| alpha(light, 0.55 * (1. - y / EDGE_FALL).max(0.));
+/// The whole border of a [`card_frame`], its top edge lit: white along the top, fading down the
+/// sides. GPUI paints a box's own border over its children, so the frame's border is transparent
+/// (it keeps the room) and the visible one is this child.
+pub fn lit_border(radius: Pixels, cx: &App) -> Div {
+    let t = theme(cx);
+    let radius = f32::from(radius);
+    let light = t.fg_strong;
+    let at = |y: f32| if y < 1. { light } else { alpha(light, 0.55 * (1. - (y - 2.).max(0.) / (EDGE_FALL - 2.))) };
+    // One colour per border, so the corners are cut into slices that get darker.
+    let cuts = [0., 1., 2., 4., 7., 10., radius.max(11.)];
+    let slices = cuts.windows(2).map(|cut| {
+        let (top, bottom) = (cut[0], cut[1]);
+        div().absolute().left_0().right_0().top(px(top)).h(px(bottom - top)).overflow_hidden().child(
+            div()
+                .absolute()
+                .left_0()
+                .right_0()
+                .top(px(-top))
+                // Corners are never rounder than half the height.
+                .h(px(radius * 2.))
+                .border_t_1()
+                .border_l_1()
+                .border_r_1()
+                .border_color(at((top + bottom - 1.) / 2.))
+                .rounded_t(px(radius)),
+        )
+    });
     let side = || {
-        div().absolute().top(px(radius)).h(px(EDGE_FALL - radius)).w(px(1.)).bg(linear_gradient(
+        let from = cuts[cuts.len() - 1];
+        div().absolute().top(px(from)).h(px(EDGE_FALL - from)).w(px(1.)).bg(linear_gradient(
             180.,
-            linear_color_stop(at(radius), 0.),
-            linear_color_stop(at(EDGE_FALL), 1.),
+            linear_color_stop(at(from), 0.),
+            linear_color_stop(alpha(light, 0.), 1.),
         ))
     };
-    div()
-        .absolute()
-        .top(px(-1.))
-        .left(px(-1.))
-        .right(px(-1.))
-        .h(px(EDGE_FALL))
-        // The corners: GPUI borders have one colour, so they get the average of the fall there.
+    let whole = || div().absolute().top(px(-1.)).left(px(-1.)).right(px(-1.)).bottom(px(-1.));
+    whole()
+        .child(div().size_full().border_1().border_color(t.frame).rounded(px(radius)))
+        // A card lower than the fall ends the light at its bottom corners.
         .child(
             div()
                 .absolute()
                 .top_0()
                 .left_0()
                 .right_0()
-                .h(px(radius))
-                .border_t_1()
-                .border_l_1()
-                .border_r_1()
-                .border_color(at(radius / 2.))
-                .rounded_t(px(radius)),
+                .bottom(px(radius))
+                .overflow_hidden()
+                .children(slices)
+                .child(side().left_0())
+                .child(side().right_0()),
         )
-        .child(div().absolute().top_0().left(px(radius * 0.7)).right(px(radius * 0.7)).h(px(1.)).bg(light))
-        .child(side().left_0())
-        .child(side().right_0())
 }
 
 /// A small floating box with one line of text: tooltips, the drag chip.

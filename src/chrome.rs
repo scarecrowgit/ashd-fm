@@ -138,6 +138,7 @@ pub fn footer(app: &mut FmApp, window: &mut Window, cx: &mut Context<FmApp>) -> 
     let t = theme(cx).clone();
     let jobs: Vec<&Job> = overlays::panel_jobs(app).collect();
     let keys = f32::from(window.viewport_size().width) > theme::BREAK_LIST;
+    let in_space = app.space.is_open();
 
     div()
         .relative()
@@ -158,7 +159,8 @@ pub fn footer(app: &mut FmApp, window: &mut Window, cx: &mut Context<FmApp>) -> 
         .when(unsafe { libc::geteuid() } == 0, |d| {
             d.child(div().flex_none().text_color(t.fg_strong).child("Administrator"))
         })
-        .child(div().flex_none().child(status(app)))
+        // The space view says itself what it counts, and the list's keys are off in it.
+        .when(!in_space, |d| d.child(div().flex_none().child(status(app))))
         .when(!jobs.is_empty(), |d| {
             d.child(
                 div().min_w_0().overflow_hidden().child(
@@ -188,9 +190,14 @@ pub fn footer(app: &mut FmApp, window: &mut Window, cx: &mut Context<FmApp>) -> 
                     .items_center()
                     .gap(px(15.))
                     .cursor_pointer()
-                    .child(ui::key_hint("Space", "Quick Look", 5., cx))
-                    .child(ui::key_hint("/", "Filter", 5., cx))
-                    .child(ui::key_hint("Ctrl+L", "Path", 5., cx))
+                    .map(|d| {
+                        if in_space {
+                            return d.child(ui::key_hint("Esc", "Back", 5., cx));
+                        }
+                        d.child(ui::key_hint("Space", "Quick Look", 5., cx))
+                            .child(ui::key_hint("/", "Filter", 5., cx))
+                            .child(ui::key_hint("Ctrl+L", "Path", 5., cx))
+                    })
                     .child(ui::key_hint("?", "Keys", 5., cx))
                     .on_click(|_, window, cx| window.dispatch_action(Box::new(crate::actions::KeyHints), cx)),
             )

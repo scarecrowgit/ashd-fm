@@ -540,31 +540,13 @@ fn popup(app: &FmApp, t: &Theme, cx: &mut Context<FmApp>) -> Option<AnyElement> 
     }
     let row = || div().min_h(px(36.)).px(px(12.)).py(px(6.)).flex().items_center().gap(px(12.)).rounded(t.radius_row);
     let mut panel = keep_focus(
-        div()
+        ui::card_frame(t.radius_control, cx)
             .absolute()
             .top(px(POPUP_TOP))
             .left(px(-12.))
             .right_0()
             .p(px(6.))
-            .bg(t.surface)
-            .border_1()
-            .border_color(gpui::transparent_black())
-            .rounded(t.radius_control)
-            .text_color(t.fg)
             .occlude(),
-    )
-    // GPUI paints a border over the children, so the lit edge would lie under the panel's own:
-    // the visible border is a child too.
-    .child(
-        div()
-            .absolute()
-            .top(px(-1.))
-            .bottom(px(-1.))
-            .left(px(-1.))
-            .right(px(-1.))
-            .border_1()
-            .border_color(t.frame)
-            .rounded(t.radius_control),
     );
 
     if let Some(error) = &st.error {
@@ -638,7 +620,7 @@ fn popup(app: &FmApp, t: &Theme, cx: &mut Context<FmApp>) -> Option<AnyElement> 
             app.focus_list(window);
         }),
     );
-    let panel = panel.child(keys.child(esc)).child(ui::lit_edge(10., cx));
+    let panel = panel.child(keys.child(esc)).child(ui::lit_border(t.radius_control, cx));
 
     Some(
         panel

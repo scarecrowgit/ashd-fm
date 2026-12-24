@@ -63,23 +63,23 @@ pub fn is_archive(path: &Path) -> bool {
 pub fn extract(app: &mut FmApp, paths: Vec<PathBuf>, cx: &mut Context<FmApp>) {
     let archives: Vec<PathBuf> = paths.into_iter().filter(|p| is_archive(p)).collect();
     if archives.is_empty() {
-        return overlays::toast_error(app, "Nothing to extract · not an archive", cx);
+        return overlays::toast_error(app, "Nothing to extract: this is not an archive", cx);
     }
     let what = match archives.as_slice() {
         [one] => name_of(one),
         many => plural(many.len() as u64, "archive"),
     };
-    overlays::toast(app, format!("Extracting {what}…"), cx);
+    overlays::toast(app, format!("Extracting {what}"), cx);
     let task = cx.background_spawn({
         let archives = archives.clone();
-        async move { archives.iter().map(|a| extract_one(a).map_err(|e| format!("{} · {e}", name_of(a)))).collect::<Vec<_>>() }
+        async move { archives.iter().map(|a| extract_one(a).map_err(|e| format!("{}: {e}", name_of(a)))).collect::<Vec<_>>() }
     });
     cx.spawn(async move |this, cx| {
         let results = task.await;
         this.update(cx, |app, cx| {
             let done: Vec<&PathBuf> = results.iter().filter_map(|r| r.as_ref().ok()).collect();
             if let Some(err) = results.iter().find_map(|r| r.as_ref().err()) {
-                overlays::toast_error(app, format!("Extract failed · {err}"), cx);
+                overlays::toast_error(app, format!("Could not extract {err}"), cx);
             } else if let [one] = done.as_slice() {
                 let parent = one.parent().map(Path::to_path_buf).unwrap_or_default();
                 let text = format!("Extracted to {}", name_of(one));

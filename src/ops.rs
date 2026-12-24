@@ -437,7 +437,7 @@ fn finish_job(app: &mut FmApp, job: Job, result: Result<Outcome, Stop>, cx: &mut
                 format!("{} {}", kind.past(), plural(outcome.files, "file"))
             };
             if outcome.skipped > 0 && !(outcome.items == 0 && kind == TransferKind::Move && outcome.skipped == job.sources.len()) {
-                text += &format!(" · {} skipped", outcome.skipped);
+                text += &format!(", {} skipped", outcome.skipped);
             }
             if kind == TransferKind::Move {
                 // Tags follow their files.
@@ -451,8 +451,8 @@ fn finish_job(app: &mut FmApp, job: Job, result: Result<Outcome, Stop>, cx: &mut
             let open = (outcome.items > 0).then(|| (job.to.clone(), outcome.created.first().cloned()));
             overlays::show_toast(app, Toast { text: text.into(), error: false, open, undo }, cx);
         }
-        Err(Stop::Cancelled) => overlays::toast(app, format!("{} cancelled", kind.noun()), cx),
-        Err(Stop::Failed(message)) => overlays::toast_error(app, format!("{} failed · {message}", kind.noun()), cx),
+        Err(Stop::Cancelled) => overlays::toast(app, format!("Stopped {}", kind.present().to_lowercase()), cx),
+        Err(Stop::Failed(message)) => overlays::toast_error(app, format!("Could not {}: {message}", kind.noun().to_lowercase()), cx),
     }
     if app.lists_many_folders() || job.touches(app.cwd()) {
         app.reload(cx);
@@ -536,9 +536,9 @@ pub fn undo(_app: &mut FmApp, op: UndoOp, cx: &mut Context<FmApp>) {
             match result {
                 Ok(n) => {
                     sidebar::move_tags(app, &moved_back, cx);
-                    overlays::toast(app, format!("Undone · {}", plural(n as u64, "item")), cx)
+                    overlays::toast(app, format!("Undone for {}", plural(n as u64, "item")), cx)
                 }
-                Err(message) => overlays::toast_error(app, format!("Undo failed · {message}"), cx),
+                Err(message) => overlays::toast_error(app, format!("Could not undo: {message}"), cx),
             }
             app.reload(cx);
         })
@@ -556,7 +556,7 @@ pub fn trash_paths(app: &mut FmApp, paths: Vec<PathBuf>, cx: &mut Context<FmApp>
     }
     let trash_root = fs_model::trash_dir();
     if paths.iter().any(|p| p.starts_with(&trash_root)) {
-        return overlays::toast_error(app, "Already in the trash · shift+d deletes permanently", cx);
+        return overlays::toast_error(app, "Already in the trash. Shift+D deletes for good", cx);
     }
     let dirs: Vec<PathBuf> = paths.iter().filter_map(|p| p.parent().map(Path::to_path_buf)).collect();
     let task = cx.background_spawn(async move {
@@ -593,13 +593,13 @@ pub fn trash_paths(app: &mut FmApp, paths: Vec<PathBuf>, cx: &mut Context<FmApp>
             sidebar::forget_paths(app, &trashed, cx);
             if done > 0 {
                 let undo = (restorable.len() == done).then_some(UndoOp::Trashed(restorable));
-                let text = format!("Moved {} to trash", plural(done as u64, "item"));
+                let text = format!("Moved {} to trash", describe(&trashed));
                 overlays::show_toast(app, Toast { text: text.into(), error: false, open: None, undo }, cx);
             }
             if let Some(message) = error
                 && done == 0
             {
-                overlays::toast_error(app, format!("Trash failed · {message}"), cx);
+                overlays::toast_error(app, format!("Not moved to trash: {message}"), cx);
             }
             let dirs: Vec<&Path> = dirs.iter().map(PathBuf::as_path).collect();
             reload_if_showing(app, &dirs, cx);
@@ -616,29 +616,25 @@ pub fn delete_permanently(_app: &mut FmApp, paths: Vec<PathBuf>, cx: &mut Contex
     }
     let dirs: Vec<PathBuf> = paths.iter().filter_map(|p| p.parent().map(Path::to_path_buf)).collect();
     let task = cx.background_spawn(async move {
-        let mut done = 0u64;
         let mut gone: Vec<PathBuf> = Vec::new();
         let mut error = None;
         for path in &paths {
             match transfer::remove_tree(path) {
-                Ok(()) => {
-                    done += 1;
-                    gone.push(path.clone());
-                }
+                Ok(()) => gone.push(path.clone()),
                 Err(e) => {
                     error.get_or_insert(format!("{}: {e}", name_of(path)));
                 }
             }
         }
-        (done, error, gone)
+        (error, gone)
     });
     cx.spawn(async move |this, cx| {
-        let (done, error, gone) = task.await;
+        let (error, gone) = task.await;
         this.update(cx, |app, cx| {
             sidebar::forget_paths(app, &gone, cx);
             match error {
-                Some(message) => overlays::toast_error(app, format!("Delete failed · {message}"), cx),
-                None => overlays::toast(app, format!("Deleted {}", plural(done, "item")), cx),
+                Some(message) => overlays::toast_error(app, format!("Could not delete {message}"), cx),
+                None => overlays::toast(app, format!("Deleted {} for good", describe(&gone)), cx),
             }
             let dirs: Vec<&Path> = dirs.iter().map(PathBuf::as_path).collect();
             reload_if_showing(app, &dirs, cx);
@@ -652,7 +648,7 @@ pub fn delete_permanently(_app: &mut FmApp, paths: Vec<PathBuf>, cx: &mut Contex
 
 fn create_new(app: &mut FmApp, folder: bool, cx: &mut Context<FmApp>) {
     let Some(dir) = app.real_cwd().map(Path::to_path_buf) else {
-        return overlays::toast_error(app, "Open a folder first · a tag view has nowhere to create it", cx);
+        return overlays::toast_error(app, "Open a folder first: a tag is not a place for new files", cx);
     };
     let task = cx.background_spawn({
         let dir = dir.clone();
@@ -683,7 +679,7 @@ fn create_new(app: &mut FmApp, folder: bool, cx: &mut Context<FmApp>) {
             Ok(_) => {}
             Err(message) => {
                 let what = if folder { "folder" } else { "file" };
-                overlays::toast_error(app, format!("Could not create the {what} · {message}"), cx)
+                overlays::toast_error(app, format!("Could not make the {what}: {message}"), cx)
             }
         })
         .ok();
@@ -700,10 +696,10 @@ fn set_clipboard(app: &mut FmApp, mode: ClipMode, cx: &mut Context<FmApp>) {
     }
     let text = paths.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join("\n");
     cx.write_to_clipboard(ClipboardItem::new_string(text));
-    let what = plural(paths.len() as u64, "file");
+    let what = describe(&paths);
     let message = match mode {
-        ClipMode::Copy => format!("{what} copied to clipboard"),
-        ClipMode::Cut => format!("{what} cut"),
+        ClipMode::Copy => format!("{what} copied, P pastes"),
+        ClipMode::Cut => format!("{what} cut, P moves"),
     };
     app.ops.clipboard = Some(Clipboard { mode, paths });
     overlays::toast(app, message, cx);
@@ -723,7 +719,7 @@ pub fn act_paste(app: &mut FmApp, _: &Paste, _window: &mut Window, cx: &mut Cont
         return overlays::toast(app, "Nothing to paste", cx);
     };
     let Some(dest) = app.real_cwd().map(Path::to_path_buf) else {
-        return overlays::toast_error(app, "Open a folder first · cannot paste into a tag view", cx);
+        return overlays::toast_error(app, "Open a folder first: nothing can be pasted into a tag", cx);
     };
     match clip.mode {
         ClipMode::Copy => start_job(app, clip.paths, dest, TransferKind::Copy, false, cx),
