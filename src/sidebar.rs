@@ -962,13 +962,13 @@ pub fn render(app: &mut FmApp, width: f32, cx: &mut Context<FmApp>) -> AnyElemen
         tags.push(el.into_any_element());
     }
 
-    // The hairline is a child of its own under the scrolling rows, so a tick can lie on it.
+    // The hairline is a child of its own over the scrolling rows: they reach the edge, so the
+    // tick stands against it.
     div()
         .relative()
         .w(px(width))
         .flex_none()
         .h_full()
-        .child(div().absolute().top_0().bottom_0().right_0().w(px(1.)).bg(t.line))
         .child(
             div()
                 .id("sidebar")
@@ -983,5 +983,6 @@ pub fn render(app: &mut FmApp, width: f32, cx: &mut Context<FmApp>) -> AnyElemen
                 .child(section(drives))
                 .child(section(tags)),
         )
+        .child(div().absolute().top_0().bottom_0().right_0().w(px(1.)).bg(t.line))
         .into_any_element()
 }

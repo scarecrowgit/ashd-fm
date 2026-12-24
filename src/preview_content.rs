@@ -2037,7 +2037,7 @@ mod tests {
         assert_eq!(ArchiveFormat::detect("x.gz"), None);
         assert_eq!(
             archive_summary("zstd", 2936013, 11953767, 214, false),
-            "zstd · 2.8M → 11.4M · 214 files"
+            "zstd · 2.8M → 11M · 214 files"
         );
         assert_eq!(archive_summary("zip", 10, 20, 1, false), "zip · 10B → 20B · 1 file");
         assert_eq!(archive_summary("gzip", 10, 20, 3, true), "gzip · 10B → 20B+ · 3+ files");

@@ -473,7 +473,7 @@ pub fn render(app: &mut FmApp, window: &mut Window, cx: &mut Context<FmApp>) -> 
                 .child(ui::label(meta, cx).text_size(px(10.)).line_height(px(14.)).truncate()),
         )
         .child(
-            ui::button("ql-primary", kind.label(), ButtonKind::Primary, cx).on_click(cx.listener(
+            ui::button_small("ql-primary", kind.label(), ButtonKind::Primary, cx).on_click(cx.listener(
                 |this, _: &ClickEvent, _, cx| {
                     open_primary(this, cx);
                 },
