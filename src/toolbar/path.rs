@@ -1,35 +1,37 @@
-//! Path bar: crumbs ⇄ edit mode with autocomplete (SPEC §4.2).
+//! Where you are, as a title under the folder above it, and the field that takes its place
+//! while a path is typed, with completions.
 
 use std::{
-    cell::Cell,
+    collections::HashMap,
     fs,
     path::{Component, Path, PathBuf},
-    rc::Rc,
     sync::Arc,
     time::Duration,
 };
 
 use gpui::{
-    Animation, AnimationExt, AnyElement, Context, CursorStyle, Entity, Focusable, MouseButton, Pixels,
-    SharedString, Window, canvas, deferred, div, font, prelude::*, px,
+    Animation, AnimationExt, AnyElement, Context, Entity, Focusable, MouseButton, SharedString, Window, deferred,
+    div, prelude::*, px,
 };
 
 use super::keep_focus;
 use crate::{
     app::FmApp,
     fs_model::{self, natural_cmp},
-    icons::{Icon, icon},
+    icons::icon,
     text_input::{TextInput, TextInputEvent},
     theme::{self, Theme, theme},
-    ui::keycap,
+    ui,
 };
 
-/// Rows in the autocomplete dropdown.
+/// Rows in the list of completions.
 const MAX_CANDIDATES: usize = 8;
 /// Entries read from one directory for autocomplete.
 const MAX_LISTING: usize = 5000;
-/// Popups sit this far below the top of their 32px field.
-pub(super) const POPUP_TOP: f32 = 36.;
+/// The completions begin this far below the top of the field, 11px under its line…
+const POPUP_TOP: f32 = 46.;
+/// …and rise this far while they appear.
+const POPUP_RISE: f32 = 8.;
 
 #[derive(Clone)]
 struct DirItem {
@@ -43,7 +45,10 @@ pub(super) struct PathBarState {
     /// "No such directory: …" — shown until the text changes.
     error: Option<SharedString>,
     candidates: Vec<DirItem>,
+    /// The row chosen with the arrows; without one, [`PathBarState::lit`] says which is meant.
     highlight: Option<usize>,
+    /// Items in the folders among the candidates, by name, as far as they are counted.
+    counts: HashMap<String, usize>,
     /// The typed text up to and including its last `/`, and what follows it.
     typed_dir: String,
     typed_segment: String,
@@ -53,8 +58,6 @@ pub(super) struct PathBarState {
     generation: u64,
     /// Animation key: bumped whenever the dropdown (re)appears.
     epoch: usize,
-    /// Width of the bar on the previous frame (for crumb overflow).
-    width: Rc<Cell<Pixels>>,
 }
 
 impl PathBarState {
@@ -65,17 +68,26 @@ impl PathBarState {
             error: None,
             candidates: Vec::new(),
             highlight: None,
+            counts: HashMap::new(),
             typed_dir: String::new(),
             typed_segment: String::new(),
             listing: None,
             generation: 0,
             epoch: 0,
-            width: Rc::new(Cell::new(px(0.))),
         }
     }
 
     fn popup_visible(&self) -> bool {
         self.error.is_some() || !self.candidates.is_empty()
+    }
+
+    /// The candidate `enter` goes to: the one chosen with the arrows, or else what the typed
+    /// name begins. Nothing while the path ends in `/`: that is a folder as it stands.
+    fn lit(&self) -> Option<usize> {
+        if self.error.is_some() {
+            return None;
+        }
+        self.highlight.or_else(|| implied(&self.candidates, &self.typed_segment))
     }
 
     fn candidate_text(&self, item: &DirItem) -> String {
@@ -97,6 +109,7 @@ impl PathBarState {
             None => Vec::new(),
         };
         self.highlight = None;
+        self.counts.clear();
         if !was_visible && self.popup_visible() {
             self.epoch += 1;
         }
@@ -126,7 +139,7 @@ pub(super) fn start_edit(app: &mut FmApp, window: &mut Window, cx: &mut Context<
     cx.notify();
 }
 
-/// Back to crumbs without navigating. Does not move focus (callers do, when they should).
+/// Back to the title without navigating. Does not move focus (callers do, when they should).
 pub(super) fn leave_edit(app: &mut FmApp, cx: &mut Context<FmApp>) {
     let st = &mut app.toolbar.path;
     if !st.editing {
@@ -174,7 +187,7 @@ fn move_highlight(app: &mut FmApp, delta: isize, cx: &mut Context<FmApp>) {
     if n == 0 || st.error.is_some() {
         return;
     }
-    st.highlight = Some(match st.highlight {
+    st.highlight = Some(match st.lit() {
         None if delta > 0 => 0,
         None => (n - 1) as usize,
         Some(i) => (i as isize + delta).rem_euclid(n) as usize,
@@ -206,6 +219,7 @@ fn refresh_candidates(app: &mut FmApp, cx: &mut Context<FmApp>) {
     let dir = if st.typed_dir.is_empty() { cwd } else { resolve(&st.typed_dir, &cwd) };
     if st.listing.as_ref().is_some_and(|(cached, _)| *cached == dir) {
         st.apply_listing();
+        count_candidates(app, cx);
         cx.notify();
         return;
     }
@@ -225,6 +239,7 @@ fn refresh_candidates(app: &mut FmApp, cx: &mut Context<FmApp>) {
             if st.editing && st.generation == generation {
                 st.listing = Some((dir, Arc::new(items)));
                 st.apply_listing();
+                count_candidates(app, cx);
                 cx.notify();
             }
         })
@@ -234,8 +249,8 @@ fn refresh_candidates(app: &mut FmApp, cx: &mut Context<FmApp>) {
     cx.notify();
 }
 
-/// `tab`: complete to the highlighted candidate, the only candidate, the common prefix of all
-/// candidates, or else the first one.
+/// `tab`: complete to the candidate chosen with the arrows, the only candidate, the common
+/// prefix of all candidates, or else the lit one.
 fn complete(app: &mut FmApp, cx: &mut Context<FmApp>) {
     let st = &mut app.toolbar.path;
     if st.candidates.is_empty() || st.error.is_some() {
@@ -249,7 +264,7 @@ fn complete(app: &mut FmApp, cx: &mut Context<FmApp>) {
             if common.chars().count() > st.typed_segment.chars().count() {
                 format!("{}{}", st.typed_dir, common)
             } else {
-                st.candidate_text(&st.candidates[0])
+                st.candidate_text(&st.candidates[st.lit().unwrap_or(0)])
             }
         }
     };
@@ -260,8 +275,7 @@ fn complete(app: &mut FmApp, cx: &mut Context<FmApp>) {
 /// `enter`.
 fn submit(app: &mut FmApp, window: &mut Window, cx: &mut Context<FmApp>) {
     let st = &app.toolbar.path;
-    if st.error.is_none()
-        && let Some(ix) = st.highlight
+    if let Some(ix) = st.lit()
         && ix < st.candidates.len()
     {
         return accept(app, ix, window, cx);
@@ -302,7 +316,7 @@ fn submit(app: &mut FmApp, window: &mut Window, cx: &mut Context<FmApp>) {
     .detach();
 }
 
-/// Accept a dropdown row: folders are entered, files get the cursor in their folder.
+/// Accept a row: folders are entered, files get the cursor in their folder.
 fn accept(app: &mut FmApp, ix: usize, window: &mut Window, cx: &mut Context<FmApp>) {
     let st = &app.toolbar.path;
     let Some(item) = st.candidates.get(ix) else { return };
@@ -326,8 +340,8 @@ fn go_to_file(app: &mut FmApp, file: PathBuf, window: &mut Window, cx: &mut Cont
     reveal(app, file, cx);
 }
 
-/// Show `path`'s folder with the cursor on `path`.
-pub(super) fn reveal(app: &mut FmApp, path: PathBuf, cx: &mut Context<FmApp>) {
+/// Show `path`'s folder with the cursor on `path` (leaves a search).
+pub fn reveal(app: &mut FmApp, path: PathBuf, cx: &mut Context<FmApp>) {
     match path.parent() {
         Some(parent) if parent != app.cwd() => {
             app.navigate(parent.to_path_buf(), cx);
@@ -337,6 +351,33 @@ pub(super) fn reveal(app: &mut FmApp, path: PathBuf, cx: &mut Context<FmApp>) {
         Some(_) => app.reload_and_focus(path, false, cx),
         None => app.navigate(path, cx),
     }
+}
+
+/// Count what is in the candidate folders, off the main thread.
+fn count_candidates(app: &mut FmApp, cx: &mut Context<FmApp>) {
+    let st = &app.toolbar.path;
+    let Some((dir, _)) = st.listing.clone() else { return };
+    let names: Vec<String> = st.candidates.iter().filter(|c| c.is_dir).map(|c| c.name.clone()).collect();
+    if names.is_empty() {
+        return;
+    }
+    let generation = st.generation;
+    let task = cx.background_spawn(async move {
+        let count = |name: String| fs::read_dir(dir.join(&name)).ok().map(|items| (name, items.count()));
+        names.into_iter().filter_map(count).collect::<HashMap<_, _>>()
+    });
+    cx.spawn(async move |this, cx| {
+        let counts = task.await;
+        this.update(cx, |app, cx| {
+            let st = &mut app.toolbar.path;
+            if st.editing && st.generation == generation {
+                st.counts = counts;
+                cx.notify();
+            }
+        })
+        .ok();
+    })
+    .detach();
 }
 
 // ── pure helpers ─────────────────────────────────────────────────────────────
@@ -392,234 +433,165 @@ fn common_prefix<'a>(mut names: impl Iterator<Item = &'a str>) -> String {
     prefix.into_iter().collect()
 }
 
-/// Crumbs for `cwd`: label + the ancestor it navigates to. Home collapses to `~`.
-fn crumbs(cwd: &Path) -> Vec<(String, PathBuf)> {
-    // A tag view is one crumb, `Tags › red`, that leads nowhere else.
-    if fs_model::tag_of(cwd).is_some() {
-        return vec![(fs_model::display_path(cwd), cwd.to_path_buf())];
+/// The candidate a typed name stands for: the one called exactly that, or else the first.
+fn implied(candidates: &[DirItem], segment: &str) -> Option<usize> {
+    if segment.is_empty() || candidates.is_empty() {
+        return None;
     }
-    let home = fs_model::home_dir();
-    let (label, mut acc, rest) = match cwd.strip_prefix(&home) {
-        Ok(rest) => ("~", home.clone(), rest),
-        Err(_) => ("/", PathBuf::from("/"), cwd.strip_prefix("/").unwrap_or(cwd)),
-    };
-    let mut out = vec![(label.to_string(), acc.clone())];
-    for component in rest.components() {
-        if let Component::Normal(name) = component {
-            acc.push(name);
-            out.push((name.to_string_lossy().into_owned(), acc.clone()));
+    Some(candidates.iter().position(|c| c.name == segment).unwrap_or(0))
+}
+
+/// The two lines of the header: the path of the folder above, with a `/` at the end, and the
+/// name of this one. No first line for `/`.
+pub(super) fn title_lines(cwd: &Path) -> (Option<String>, String) {
+    if let Some(tag) = fs_model::tag_of(cwd) {
+        return (Some("Tag".into()), fs_model::tag_label(tag).to_string());
+    }
+    let above = cwd.parent().map(|parent| {
+        let mut text = fs_model::display_path(parent);
+        if !text.ends_with('/') {
+            text.push('/');
         }
-    }
-    out
+        text
+    });
+    let name = match cwd.file_name() {
+        // The folder is called `files`.
+        _ if cwd == fs_model::trash_dir() => "Trash".into(),
+        Some(name) => name.to_string_lossy().into_owned(),
+        None => "/".into(),
+    };
+    (above, name)
 }
 
 // ── rendering ────────────────────────────────────────────────────────────────
 
-pub(super) fn render(app: &mut FmApp, window: &mut Window, cx: &mut Context<FmApp>) -> AnyElement {
+/// The folder above as a button (also a drop target), and the title. A click on the title
+/// types a path.
+pub(super) fn title(app: &FmApp, cx: &mut Context<FmApp>) -> AnyElement {
     let t = theme(cx).clone();
-    let bar = if app.toolbar.path.editing { edit_bar(app, &t, cx) } else { crumb_bar(app, &t, window, cx) };
+    let (above, name) = title_lines(app.cwd());
+    let line = div().h(px(21.)).flex().min_w_0().text_color(t.fg_subtle);
+    let line = match (above, app.cwd().parent().filter(|_| !app.in_tag_view())) {
+        (Some(text), Some(parent)) => {
+            let strong = t.fg_strong;
+            let button = crate::file_view::as_drop_target(app, div().id("folder-above"), parent.to_path_buf(), cx);
+            line.child(
+                button
+                    .min_w_0()
+                    .truncate()
+                    .cursor_pointer()
+                    .hover(move |s| s.text_color(strong))
+                    .child(SharedString::from(text))
+                    .on_click(cx.listener(|app, _, window, cx| {
+                        app.focus_list(window);
+                        app.go_parent(cx)
+                    })),
+            )
+        }
+        (text, _) => line.children(text),
+    };
+    div()
+        .flex_1()
+        .min_w_0()
+        .child(line)
+        .child(
+            div().mt(px(2.)).flex().child(
+                ui::title(name, cx)
+                    .id("folder-title")
+                    .min_w_0()
+                    .truncate()
+                    .on_click(cx.listener(|app, _, window, cx| start_edit(app, window, cx))),
+            ),
+        )
+        .into_any_element()
+}
 
-    // Remember the bar's width; when it changes, draw once more so the crumbs can re-fit.
-    let width = app.toolbar.path.width.clone();
-    let measure = canvas(
-        move |bounds, window, _| {
-            if width.get() != bounds.size.width {
-                width.set(bounds.size.width);
-                window.on_next_frame(|window, _| window.refresh());
-            }
-        },
-        |_, _, _, _| {},
+/// The path being typed, in place of the whole header.
+pub(super) fn field(app: &FmApp, cx: &mut Context<FmApp>) -> AnyElement {
+    let t = theme(cx).clone();
+    let input = keep_focus(
+        div()
+            .id("path-edit")
+            .w_full()
+            .flex()
+            .pb(px(8.))
+            .border_b_1()
+            .border_color(t.line_strong)
+            .font_family(t.font_mono.clone())
+            .text_size(px(18.))
+            .line_height(px(26.))
+            .text_color(t.fg_strong),
     )
-    .absolute()
-    .top_0()
-    .left_0()
-    .size_full();
-
+    .child(app.toolbar.path.input.clone());
     div()
         .relative()
         .flex_1()
         .min_w_0()
-        .h(px(32.))
-        .child(bar)
-        .child(measure)
+        .child(input)
         .when_some(popup(app, &t, cx), |d, popup| d.child(deferred(popup)))
         .into_any_element()
 }
 
-fn crumb_bar(app: &FmApp, t: &Theme, window: &mut Window, cx: &mut Context<FmApp>) -> AnyElement {
-    let crumbs = crumbs(app.cwd());
-    let last = crumbs.len() - 1;
-
-    // Keep the tail visible: drop leading segments (shown as `…`) until the rest fits.
-    let text_system = window.text_system();
-    let font_id = text_system.resolve_font(&font(t.font_mono.clone()));
-    let advance = text_system.em_advance(font_id, px(12.)).map(f32::from).unwrap_or(7.2);
-    let bar_width = f32::from(app.toolbar.path.width.get());
-    const GAP: f32 = 4.;
-    let crumb_width = |label: &str| label.chars().count() as f32 * advance + 12.;
-    let separator = advance + GAP;
-    // border + padding, the `ctrl+l` keycap (6 glyphs at 10.5 + padding + border) and its gap.
-    let available = bar_width - 22. - (6. * advance * 10.5 / 12. + 12.) - GAP - 4.;
-    let tail_width = |first: usize| {
-        let body: f32 = crumbs[first..]
-            .iter()
-            .map(|(label, _)| crumb_width(label) + GAP + if label.as_str() == "/" { 0. } else { separator })
-            .sum();
-        body + if first > 0 { 2. * separator } else { 0. }
-    };
-    let mut first = 0;
-    if bar_width > 0. {
-        while first < last && tail_width(first) > available {
-            first += 1;
-        }
-    }
-
-    let slash = || div().flex_none().child("/");
-    let mut row = div().flex().flex_1().min_w_0().items_center().gap(px(GAP)).overflow_hidden();
-    if first > 0 {
-        row = row.child(div().flex_none().child("…")).child(slash());
-    }
-    for (ix, (label, target)) in crumbs.into_iter().enumerate().skip(first) {
-        let is_root = label == "/";
-        let (hover_bg, hover_fg) = (t.surface_2, t.fg);
-        let crumb = div().id(("crumb", ix));
-        // Every ancestor is a drop target; the current folder itself is not.
-        let crumb =
-            if ix == last { crumb } else { crate::file_view::as_drop_target(app, crumb, target.clone(), cx) };
-        row = row.child(
-            crumb
-                .flex_none()
-                .px(px(6.))
-                .py(px(2.))
-                .rounded(t.radius_control)
-                .text_color(if ix == last { t.fg } else { t.fg_muted })
-                .cursor_pointer()
-                .hover(move |s| s.bg(hover_bg).text_color(hover_fg))
-                .child(SharedString::from(label))
-                .on_click(cx.listener(move |app, _, _, cx| {
-                    cx.stop_propagation();
-                    app.navigate(target.clone(), cx);
-                })),
-        );
-        if !is_root {
-            row = row.child(slash());
-        }
-    }
-
-    div()
-        .id("path-bar")
-        .h(px(32.))
-        .w_full()
-        .flex()
-        .items_center()
-        .gap(px(GAP))
-        .px(px(10.))
-        .bg(t.bg)
-        .border_1()
-        .border_color(t.line)
-        .rounded(t.radius_control)
-        .overflow_hidden()
-        .font_family(t.font_mono.clone())
-        .text_size(px(12.))
-        .text_color(t.fg_muted)
-        .cursor(CursorStyle::IBeam)
-        .on_click(cx.listener(|app, _, window, cx| start_edit(app, window, cx)))
-        .child(row)
-        .child(keycap("ctrl+l", cx))
-        .into_any_element()
-}
-
-fn edit_bar(app: &FmApp, t: &Theme, cx: &mut Context<FmApp>) -> AnyElement {
-    let st = &app.toolbar.path;
-    let hover_fg = t.fg;
-    let esc = keycap("esc", cx)
-        .id("path-esc")
-        .cursor_pointer()
-        .hover(move |s| s.text_color(hover_fg))
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(|app, _, window, cx| {
-                leave_edit(app, cx);
-                app.focus_list(window);
-            }),
-        );
-    keep_focus(
-        div()
-            .id("path-edit")
-            .h(px(32.))
-            .w_full()
-            .flex()
-            .items_center()
-            .gap(px(8.))
-            .px(px(10.))
-            .bg(t.bg)
-            .border_1()
-            .border_color(if st.error.is_some() { t.err } else { t.accent })
-            .rounded(t.radius_control)
-            .font_family(t.font_mono.clone())
-            .text_size(px(12.))
-            .text_color(t.fg),
-    )
-    .child(st.input.clone())
-    .child(esc)
-    .into_any_element()
-}
-
-/// The invalid-path message or the autocomplete rows, directly under the bar.
+/// The invalid-path message or the completions, and the keys, under the field.
 fn popup(app: &FmApp, t: &Theme, cx: &mut Context<FmApp>) -> Option<AnyElement> {
     let st = &app.toolbar.path;
     if !st.editing || !st.popup_visible() {
         return None;
     }
+    let row = || div().min_h(px(36.)).px(px(12.)).py(px(6.)).flex().items_center().gap(px(12.)).rounded(t.radius_row);
     let mut panel = keep_focus(
         div()
             .absolute()
             .top(px(POPUP_TOP))
-            .left_0()
+            .left(px(-12.))
             .right_0()
-            .p(px(4.))
+            .p(px(6.))
             .bg(t.surface)
             .border_1()
-            .border_color(t.frame)
+            .border_color(gpui::transparent_black())
             .rounded(t.radius_control)
-            .occlude()
-            .font_family(t.font_mono.clone())
-            .text_size(px(12.))
-            .text_color(t.fg),
+            .text_color(t.fg)
+            .occlude(),
+    )
+    // GPUI paints a border over the children, so the lit edge would lie under the panel's own:
+    // the visible border is a child too.
+    .child(
+        div()
+            .absolute()
+            .top(px(-1.))
+            .bottom(px(-1.))
+            .left(px(-1.))
+            .right(px(-1.))
+            .border_1()
+            .border_color(t.frame)
+            .rounded(t.radius_control),
     );
 
     if let Some(error) = &st.error {
-        panel = panel.child(
-            div()
-                .h(px(28.))
-                .px(px(10.))
-                .flex()
-                .items_center()
-                .text_size(px(11.))
-                .text_color(t.err)
-                .child(div().min_w_0().truncate().child(error.clone())),
-        );
+        panel = panel.child(row().child(div().min_w_0().truncate().child(error.clone())));
     } else {
         let typed_chars = st.typed_segment.chars().count();
+        let lit = st.lit();
         for (ix, item) in st.candidates.iter().enumerate() {
-            // The typed part (whatever its case) in accent, the completion in fg.
+            let is_lit = lit == Some(ix);
+            // What is typed of the name (whatever its case) is underlined.
             let split = item.name.char_indices().nth(typed_chars).map(|(i, _)| i).unwrap_or(item.name.len());
-            let typed = format!("{}{}", st.typed_dir, &item.name[..split]);
-            let rest = format!("{}{}", &item.name[split..], if item.is_dir { "/" } else { "" });
-            let hover_bg = t.surface_2;
+            let (typed, rest) = item.name.split_at(split);
+            let count = st.counts.get(&item.name).filter(|_| item.is_dir).map(|n| match n {
+                1 => "1 item".to_string(),
+                n => format!("{} items", fs_model::format_count(*n)),
+            });
+            let (hover_bg, strong) = (t.line, t.fg_strong);
             panel = panel.child(
-                div()
+                row()
                     .id(("path-candidate", ix))
-                    .h(px(28.))
-                    .px(px(10.))
-                    .flex()
-                    .items_center()
-                    .gap(px(10.))
-                    .rounded(t.radius_control)
                     .cursor_pointer()
-                    .when(st.highlight == Some(ix), |d| d.bg(t.surface_2))
-                    .hover(move |s| s.bg(hover_bg))
-                    .child(icon(if item.is_dir { Icon::Folder } else { Icon::File }, 13.).text_color(t.fg_muted))
+                    .when(is_lit, |d| d.bg(hover_bg).text_color(strong))
+                    .hover(move |s| s.bg(hover_bg).text_color(strong))
+                    .child(
+                        icon(fs_model::FileType::from_name(&item.name, item.is_dir).icon(), 18.)
+                            .text_color(if is_lit { strong } else { t.fg_muted }),
+                    )
                     .child(
                         div()
                             .flex()
@@ -627,11 +599,22 @@ fn popup(app: &FmApp, t: &Theme, cx: &mut Context<FmApp>) -> Option<AnyElement> 
                             .min_w_0()
                             .overflow_hidden()
                             .whitespace_nowrap()
-                            .child(div().flex_none().text_color(t.accent).child(typed))
+                            .font_family(t.font_mono.clone())
+                            .text_size(px(13.))
+                            .line_height(px(20.))
+                            // Where there is no room for all of it, the name stays.
+                            .child(div().min_w_0().truncate().text_color(t.fg_subtle).child(st.typed_dir.clone()))
                             .child(
-                                div().flex_none().text_color(if item.is_dir { t.fg } else { t.fg_muted }).child(rest),
-                            ),
+                                div()
+                                    .flex_none()
+                                    .text_color(strong)
+                                    .underline()
+                                    .text_decoration_color(strong)
+                                    .child(typed.to_string()),
+                            )
+                            .child(div().flex_none().child(rest.to_string())),
                     )
+                    .children(count.map(|count| ui::small(count, cx).flex_none().whitespace_nowrap()))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |app, _, window, cx| {
@@ -643,13 +626,65 @@ fn popup(app: &FmApp, t: &Theme, cx: &mut Context<FmApp>) -> Option<AnyElement> 
         }
     }
 
+    let keys = div().flex().gap(px(18.)).px(px(10.)).pt(px(8.)).pb(px(4.));
+    let keys = keys.when(st.error.is_none(), |d| {
+        d.child(ui::key_hint("Tab", "Complete", 6., cx)).child(ui::key_hint("Enter", "Go", 6., cx))
+    });
+    let esc = ui::key_hint("Esc", "Stay here", 6., cx).id("path-esc").cursor_pointer().on_mouse_down(
+        MouseButton::Left,
+        cx.listener(|app, _, window, cx| {
+            window.prevent_default();
+            leave_edit(app, cx);
+            app.focus_list(window);
+        }),
+    );
+    let panel = panel.child(keys.child(esc)).child(ui::lit_edge(10., cx));
+
     Some(
         panel
             .with_animation(
                 ("path-popup", st.epoch),
                 Animation::new(Duration::from_millis(theme::DUR_FAST)).with_easing(theme::ease_standard),
-                |el, delta| el.opacity(delta).top(px(POPUP_TOP - 4. + 4. * delta)),
+                |el, delta| el.opacity(delta).top(px(POPUP_TOP + POPUP_RISE * (1. - delta))),
             )
             .into_any_element(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn items(names: &[&str]) -> Vec<DirItem> {
+        names.iter().map(|name| DirItem { name: name.to_string(), is_dir: true }).collect()
+    }
+
+    #[test]
+    fn typed_name_stands_for_a_candidate() {
+        let found = items(&["Docs", "docs", "docs-old"]);
+        assert_eq!(implied(&found, "do"), Some(0));
+        assert_eq!(implied(&found, "docs"), Some(1));
+        // `~/nix-new/`: the folder itself is meant, not the first thing in it.
+        assert_eq!(implied(&found, ""), None);
+        assert_eq!(implied(&[], "do"), None);
+    }
+
+    #[test]
+    fn header_lines() {
+        let home = fs_model::home_dir();
+        let lines = |path: PathBuf| title_lines(&path);
+        assert_eq!(lines(home.join("a")), (Some("~/".into()), "a".into()));
+        assert_eq!(lines(home.join("a/b")), (Some("~/a/".into()), "b".into()));
+        assert_eq!(lines("/usr".into()), (Some("/".into()), "usr".into()));
+        assert_eq!(lines("/run/media/me/KINGSTON".into()), (Some("/run/media/me/".into()), "KINGSTON".into()));
+        assert_eq!(lines("/".into()), (None, "/".into()));
+        assert_eq!(lines(fs_model::trash_dir()).1, "Trash");
+        assert_eq!(lines(fs_model::tag_location("red")), (Some("Tag".into()), "Coral".into()));
+    }
+
+    #[test]
+    fn common_prefix_ignores_case() {
+        assert_eq!(common_prefix(["Panels", "packages"].into_iter()), "Pa");
+        assert_eq!(common_prefix(std::iter::empty()), "");
+    }
 }

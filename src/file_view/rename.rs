@@ -163,7 +163,13 @@ fn commit(app: &mut FmApp, window: &mut Window, cx: &mut Context<FmApp>) {
             let old = state.path.clone();
             app.files.rename = None;
             crate::sidebar::move_tags(app, &[(old, dest.clone())], cx);
-            app.reload_and_focus(dest, false, cx);
+            if app.tab().has_results() {
+                // Stay among the results, also when the new name is not one of them.
+                app.tab_mut().pending_cursor = Some(dest);
+                app.reload(cx);
+            } else {
+                app.reload_and_focus(dest, false, cx);
+            }
             app.focus_list(window);
         }
         Err(err) => state.problem = Some(Problem::Failed(err.to_string())),

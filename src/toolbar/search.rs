@@ -1,4 +1,7 @@
-//! Filter field (SPEC §4.2) and its recursive-search mode (`ctrl+/`).
+//! The filter (`/`) and search inside folders (`ctrl+/`): both are one large field in place of
+//! the title. The filter narrows the rows of the tab; a search replaces them with what it
+//! found (see `FmApp::hold_folder` and the functions next to it), so everything that works on
+//! a row works on a result.
 
 use std::{
     collections::VecDeque,
@@ -8,140 +11,150 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 
-use gpui::{
-    Animation, AnimationExt, AnyElement, Context, Entity, Focusable, MouseButton, ScrollHandle, SharedString,
-    Window, deferred, div, point, prelude::*, px,
-};
+use gpui::{AnyElement, Context, Entity, Focusable, FontWeight, Window, div, prelude::*, px};
 
-use super::{keep_focus, path};
+use super::path;
 use crate::{
     app::FmApp,
-    fs_model::FileType,
-    icons::{Icon, icon},
+    fs_model::{self, Entry, natural_cmp},
     text_input::{TextInput, TextInputEvent},
-    theme::{self, Theme, theme},
-    ui::label,
+    theme::{self, theme},
+    ui,
 };
 
-pub(super) const FILTER_PLACEHOLDER: &str = "filter  /";
-const SEARCH_PLACEHOLDER: &str = "search recursively";
-/// Directory entries looked at before a search gives up.
-const MAX_VISITED: usize = 20_000;
+pub(super) const FILTER_PLACEHOLDER: &str = "Which file?";
+const SEARCH_PLACEHOLDER: &str = "What are you looking for?";
+/// Names looked at before a search gives up.
+const MAX_VISITED: usize = 200_000;
 const MAX_RESULTS: usize = 500;
-const DEBOUNCE_MS: u64 = 250;
-const RESULTS_W: f32 = 420.;
-const VISIBLE_ROWS: f32 = 12.;
-const ROW_H: f32 = 28.;
+const DEBOUNCE_MS: u64 = 150;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Status {
-    /// Nothing asked yet (empty query): no dropdown.
-    Idle,
-    Running,
-    Done { truncated: bool },
-}
-
-struct Hit {
-    path: PathBuf,
-    name: String,
-    /// Byte range of the match inside `name`.
-    matched: (usize, usize),
-    /// Parent folder relative to the search root, with a trailing `/`.
-    parent: SharedString,
-    icon: Icon,
-}
-
+/// The field in the header. What is asked belongs to the tab: `Tab::filter`, `Tab::search`.
 pub(super) struct FilterState {
     pub(super) input: Entity<TextInput>,
-    pub(super) search_mode: bool,
-    /// The query `results` belong to.
-    query: String,
-    status: Status,
-    results: Vec<Hit>,
-    highlight: usize,
-    generation: u64,
-    /// Stops the walk of a superseded search.
-    cancel: Arc<AtomicBool>,
-    scroll: ScrollHandle,
-    epoch: usize,
+    /// Asked for with `/`: shown while still empty.
+    open: bool,
 }
 
 impl FilterState {
     pub(super) fn new(input: Entity<TextInput>) -> Self {
-        FilterState {
-            input,
-            search_mode: false,
-            query: String::new(),
-            status: Status::Idle,
-            results: Vec::new(),
-            highlight: 0,
-            generation: 0,
-            cancel: Arc::new(AtomicBool::new(false)),
-            scroll: ScrollHandle::new(),
-            epoch: 0,
-        }
+        FilterState { input, open: false }
+    }
+}
+
+/// A search inside the folder of a tab (`Tab::search`).
+pub struct SearchView {
+    /// What is asked for now; empty before anything is typed.
+    query: String,
+    /// What the rows of the tab answer.
+    found: Option<Found>,
+    /// The folder's own rows, while the results stand in their place.
+    pub held: Option<HeldFolder>,
+    /// Stops the walk of a superseded search; also tells the searches apart.
+    cancel: Arc<AtomicBool>,
+}
+
+pub struct HeldFolder {
+    pub entries: Vec<Entry>,
+    pub cursor: Option<PathBuf>,
+}
+
+struct Found {
+    query: String,
+    limit: Option<Limit>,
+}
+
+/// Why a search stopped before it had seen everything.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Limit {
+    Results,
+    Visited,
+}
+
+impl SearchView {
+    fn new() -> Self {
+        SearchView { query: String::new(), found: None, held: None, cancel: Arc::default() }
     }
 
-    fn reset_results(&mut self) {
-        self.generation += 1;
+    /// The query the rows on screen answer.
+    pub fn answered(&self) -> Option<&str> {
+        self.found.as_ref().map(|found| found.query.as_str())
+    }
+
+    /// The search gave up before it had seen every name.
+    pub fn gave_up(&self) -> bool {
+        self.found.as_ref().is_some_and(|found| found.limit == Some(Limit::Visited))
+    }
+}
+
+impl Drop for SearchView {
+    fn drop(&mut self) {
         self.cancel.store(true, Ordering::Relaxed);
-        self.results.clear();
-        self.query.clear();
-        self.status = Status::Idle;
-        self.highlight = 0;
     }
 }
 
 // ── behaviour ────────────────────────────────────────────────────────────────
 
-/// `/`: focus the field and select what is in it.
+/// The field stands in the header instead of the title.
+pub(super) fn is_shown(app: &FmApp) -> bool {
+    app.toolbar.filter.open || app.tab().search.is_some() || !app.tab().filter.is_empty()
+}
+
+/// `/`: show the field and select what is in it.
 pub(super) fn focus_filter(app: &mut FmApp, window: &mut Window, cx: &mut Context<FmApp>) {
+    path::leave_edit(app, cx);
+    app.toolbar.filter.open = true;
     let input = app.toolbar.filter.input.clone();
     input.update(cx, |input, cx| input.select_all_text(cx));
     input.focus_handle(cx).focus(window);
     cx.notify();
 }
 
-/// Make the field show the active tab's filter.
+/// Back to the title, unless there is still something in the field.
+pub(super) fn close_field(app: &mut FmApp, cx: &mut Context<FmApp>) {
+    app.toolbar.filter.open = false;
+    cx.notify();
+}
+
+/// Make the field show what the active tab is filtered by or searched for.
 pub(super) fn sync_from_tab(app: &mut FmApp, cx: &mut Context<FmApp>) {
-    let filter = app.tab().filter.clone();
+    let tab = app.tab();
+    let (text, placeholder) = match &tab.search {
+        Some(search) => (search.query.clone(), SEARCH_PLACEHOLDER),
+        None => (tab.filter.clone(), FILTER_PLACEHOLDER),
+    };
     app.toolbar.filter.input.update(cx, |input, cx| {
-        if input.text() != filter {
-            input.set_text(filter, cx);
+        input.set_placeholder(placeholder, cx);
+        if input.text().trim() != text.trim() || text.is_empty() {
+            input.set_text(text, cx);
         }
     });
 }
 
-/// `ctrl+/`: turn the field into the recursive-search field. Whatever was typed as a filter
-/// becomes the first query.
+/// `ctrl+/`: search inside folders. Whatever was typed as a filter becomes the first query.
 pub(super) fn enter_search(app: &mut FmApp, window: &mut Window, cx: &mut Context<FmApp>) {
-    if !app.toolbar.filter.search_mode {
-        app.toolbar.filter.search_mode = true;
-        app.toolbar.filter.reset_results();
-        app.toolbar.filter.input.update(cx, |input, cx| input.set_placeholder(SEARCH_PLACEHOLDER, cx));
-        if !app.tab().filter.is_empty() {
-            // The text stays in the field as the query; the list itself is no longer filtered.
-            app.set_filter("", cx);
-        }
-        start_search(app, false, cx);
+    if app.tab().search.is_none() {
+        let tab = app.tab_mut();
+        let query = std::mem::take(&mut tab.filter);
+        tab.search = Some(SearchView::new());
+        app.toolbar.filter.input.update(cx, |input, cx| {
+            input.set_placeholder(SEARCH_PLACEHOLDER, cx);
+            input.set_text(query, cx);
+        });
+        start(app, false, cx);
     }
     focus_filter(app, window, cx);
 }
 
-/// Back to the plain live filter. Does not move focus.
-pub(super) fn exit_search(app: &mut FmApp, cx: &mut Context<FmApp>) {
-    let st = &mut app.toolbar.filter;
-    if !st.search_mode {
-        return;
+/// Focus left the field: with nothing in it there is nothing to show.
+pub(super) fn on_blur(app: &mut FmApp, cx: &mut Context<FmApp>) {
+    if app.toolbar.filter.input.read(cx).text().trim().is_empty() {
+        close_field(app, cx);
+        app.end_search(cx);
     }
-    st.search_mode = false;
-    st.reset_results();
-    st.input.update(cx, |input, cx| input.set_placeholder(FILTER_PLACEHOLDER, cx));
-    sync_from_tab(app, cx);
-    cx.notify();
 }
 
 pub(super) fn on_input_event(
@@ -151,113 +164,105 @@ pub(super) fn on_input_event(
     window: &mut Window,
     cx: &mut Context<FmApp>,
 ) {
-    let searching = app.toolbar.filter.search_mode;
+    let searching = app.tab().search.is_some();
     match event {
-        TextInputEvent::Changed if searching => start_search(app, true, cx),
+        TextInputEvent::Changed if searching => start(app, true, cx),
         TextInputEvent::Changed => {
             let text = input.read(cx).text().to_string();
             app.set_filter(text, cx);
         }
-        TextInputEvent::Submit if searching => {
-            let st = &app.toolbar.filter;
-            let current = st.query == input.read(cx).text().trim();
-            let highlight = st.highlight;
-            if current && matches!(st.status, Status::Done { .. }) && !st.results.is_empty() {
-                open_result(app, highlight, window, cx);
-            } else if !(current && st.status == Status::Running) {
-                start_search(app, false, cx);
+        // Keep what was found, give the keys to the list.
+        TextInputEvent::Submit => {
+            if app.tab().search.as_ref().is_some_and(|s| s.answered() != Some(s.query.as_str())) {
+                start(app, false, cx);
             }
-        }
-        // Keep the filter, give the keys back to the list.
-        TextInputEvent::Submit => app.focus_list(window),
-        TextInputEvent::Cancel if searching => {
-            exit_search(app, cx);
             app.focus_list(window);
         }
         TextInputEvent::Cancel => {
-            input.update(cx, |input, cx| input.set_text("", cx));
-            if !app.tab().filter.is_empty() {
-                app.set_filter("", cx);
+            if searching {
+                app.end_search(cx);
+            } else {
+                input.update(cx, |input, cx| input.set_text("", cx));
+                if !app.tab().filter.is_empty() {
+                    app.set_filter("", cx);
+                }
+                close_field(app, cx);
             }
             app.focus_list(window);
         }
-        TextInputEvent::Up if searching => move_highlight(app, -1, cx),
-        TextInputEvent::Down if searching => move_highlight(app, 1, cx),
-        // While filtering, the arrows still walk the (filtered) list.
+        // The arrows walk the rows while the field keeps the letters.
         TextInputEvent::Up => app.move_cursor(-1, cx),
         TextInputEvent::Down => app.move_cursor(1, cx),
         TextInputEvent::Tab => {}
-        TextInputEvent::Blur => exit_search(app, cx),
+        TextInputEvent::Blur => on_blur(app, cx),
     }
 }
 
-fn move_highlight(app: &mut FmApp, delta: isize, cx: &mut Context<FmApp>) {
-    let st = &mut app.toolbar.filter;
-    let n = st.results.len() as isize;
-    if n == 0 {
-        return;
-    }
-    st.highlight = (st.highlight as isize + delta).rem_euclid(n) as usize;
-    st.scroll.scroll_to_item(st.highlight);
-    cx.notify();
-}
-
-/// Go to the result's folder and put the cursor on it.
-fn open_result(app: &mut FmApp, ix: usize, window: &mut Window, cx: &mut Context<FmApp>) {
-    let Some(target) = app.toolbar.filter.results.get(ix).map(|hit| hit.path.clone()) else { return };
-    exit_search(app, cx);
-    app.focus_list(window);
-    path::reveal(app, target, cx);
-}
-
-/// Search for what is in the field, now or after the debounce. Supersedes any running search.
-fn start_search(app: &mut FmApp, debounce: bool, cx: &mut Context<FmApp>) {
+/// Search for what is in the field, now or after the debounce.
+fn start(app: &mut FmApp, debounce: bool, cx: &mut Context<FmApp>) {
     let query = app.toolbar.filter.input.read(cx).text().trim().to_string();
-    let (root, show_hidden) = (app.cwd().to_path_buf(), app.show_hidden);
-    let st = &mut app.toolbar.filter;
-    st.generation += 1;
-    st.cancel.store(true, Ordering::Relaxed);
-    if query.is_empty() {
-        st.reset_results();
-        cx.notify();
-        return;
+    let Some(search) = app.tab_mut().search.as_mut() else { return };
+    if debounce && search.query == query {
+        return; // only a space
     }
+    search.query = query;
+    if search.query.is_empty() {
+        search.cancel.store(true, Ordering::Relaxed);
+        search.found = None;
+        app.release_folder(cx);
+        return cx.notify();
+    }
+    run(app, debounce, cx);
+}
+
+/// Look again for the same: something may have changed on disk.
+pub fn rerun(app: &mut FmApp, cx: &mut Context<FmApp>) {
+    run(app, false, cx);
+}
+
+/// Supersedes any running search of the tab.
+fn run(app: &mut FmApp, debounce: bool, cx: &mut Context<FmApp>) {
+    let (root, show_hidden, tab_id) = (app.cwd().to_path_buf(), app.show_hidden, app.tab().id);
+    let Some(search) = app.tab_mut().search.as_mut() else { return };
+    search.cancel.store(true, Ordering::Relaxed);
     let cancel = Arc::new(AtomicBool::new(false));
-    st.cancel = cancel.clone();
-    let generation = st.generation;
+    search.cancel = cancel.clone();
+    let query = search.query.clone();
+    // Still the search of this tab, or has another taken its place?
+    let is_current = {
+        let cancel = cancel.clone();
+        move |app: &FmApp| {
+            let search = app.tabs.iter().find(|t| t.id == tab_id).and_then(|t| t.search.as_ref());
+            search.is_some_and(|s| Arc::ptr_eq(&s.cancel, &cancel)) && !cancel.load(Ordering::Relaxed)
+        }
+    };
     cx.spawn(async move |this, cx| {
         if debounce {
             cx.background_executor().timer(Duration::from_millis(DEBOUNCE_MS)).await;
         }
-        let current = this.update(cx, |app, cx| {
-            let st = &mut app.toolbar.filter;
-            if st.generation != generation {
-                return false;
+        let held = this.update(cx, |app, cx| {
+            let current = is_current(app);
+            if current {
+                app.hold_folder(tab_id, cx);
             }
-            if st.status == Status::Idle {
-                st.epoch += 1;
-            }
-            st.status = Status::Running;
-            cx.notify();
-            true
+            current
         });
-        if !matches!(current, Ok(true)) {
+        if !matches!(held, Ok(true)) {
             return;
         }
         let needle = query.to_lowercase();
-        let found =
-            cx.background_executor().spawn(async move { walk(&root, &needle, show_hidden, &cancel) }).await;
+        let task = cx.background_executor().spawn(async move { walk(&root, &needle, show_hidden, MAX_VISITED, &cancel) });
+        let (entries, limit) = task.await;
         this.update(cx, |app, cx| {
-            let st = &mut app.toolbar.filter;
-            if st.generation != generation {
+            if !is_current(app) {
                 return;
             }
-            st.results = found.hits;
-            st.status = Status::Done { truncated: found.truncated };
-            st.query = query;
-            st.highlight = 0;
-            st.scroll.set_offset(point(px(0.), px(0.)));
-            cx.notify();
+            let Some(search) = app.tabs.iter_mut().find(|t| t.id == tab_id).and_then(|t| t.search.as_mut()) else {
+                return;
+            };
+            let same = search.answered() == Some(query.as_str());
+            search.found = Some(Found { query, limit });
+            app.show_found(tab_id, entries, same, cx);
         })
         .ok();
     })
@@ -265,71 +270,53 @@ fn start_search(app: &mut FmApp, debounce: bool, cx: &mut Context<FmApp>) {
     cx.notify();
 }
 
-struct Found {
-    hits: Vec<Hit>,
-    truncated: bool,
-}
-
-/// Blocking breadth-first walk: shallow matches come first. Symlinks are reported but never
-/// followed; dotfiles are skipped (and not descended into) unless `show_hidden`.
-fn walk(root: &Path, needle: &str, show_hidden: bool, cancel: &AtomicBool) -> Found {
-    let mut found = Found { hits: Vec::new(), truncated: false };
-    let mut queue = VecDeque::from([root.to_path_buf()]);
+/// Blocking breadth-first walk over the names below `root`; what fits best comes first.
+/// Symlinks are reported but never followed; dotfiles are skipped (and not descended into)
+/// unless `show_hidden`.
+fn walk(root: &Path, needle: &str, show_hidden: bool, max_visited: usize, cancel: &AtomicBool) -> (Vec<Entry>, Option<Limit>) {
+    let mut hits: Vec<(usize, usize, String, PathBuf)> = Vec::new();
+    let mut limit = None;
+    let mut queue = VecDeque::from([(root.to_path_buf(), 0usize)]);
     let mut visited = 0usize;
-    while let Some(dir) = queue.pop_front() {
+    'walk: while let Some((dir, depth)) = queue.pop_front() {
         let Ok(read) = fs::read_dir(&dir) else { continue };
-        let mut entries = Vec::new();
         for entry in read.flatten() {
             if cancel.load(Ordering::Relaxed) {
-                return found;
+                return (Vec::new(), None);
             }
             visited += 1;
-            if visited > MAX_VISITED {
-                found.truncated = true;
-                break;
+            if visited > max_visited {
+                limit = Some(Limit::Visited);
+                break 'walk;
             }
             let name = entry.file_name().to_string_lossy().into_owned();
             if !show_hidden && name.starts_with('.') {
                 continue;
             }
-            let Ok(file_type) = entry.file_type() else { continue };
-            entries.push((name, file_type.is_dir(), file_type.is_symlink()));
-        }
-        entries.sort();
-        let parent: SharedString = match dir.strip_prefix(root) {
-            Ok(rel) if rel.as_os_str().is_empty() => "./".into(),
-            Ok(rel) => format!("{}/", rel.display()).into(),
-            Err(_) => format!("{}/", dir.display()).into(),
-        };
-        for (name, is_dir, is_symlink) in entries {
-            let path = dir.join(&name);
-            if let Some(matched) = find_ignore_case(&name, needle) {
-                let folder = is_dir || (is_symlink && path.is_dir());
-                found.hits.push(Hit {
-                    icon: FileType::from_name(&name, folder).icon(),
-                    path: path.clone(),
-                    name,
-                    matched,
-                    parent: parent.clone(),
-                });
-                if found.hits.len() >= MAX_RESULTS {
-                    found.truncated = true;
-                    return found;
+            if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                queue.push_back((entry.path(), depth + 1));
+            }
+            if let Some((start, _)) = find_ignore_case(&name, needle) {
+                if hits.len() == MAX_RESULTS {
+                    limit = Some(Limit::Results);
+                    break 'walk;
                 }
+                hits.push((start, depth, name, entry.path()));
             }
-            if is_dir {
-                queue.push_back(path);
-            }
-        }
-        if found.truncated {
-            break;
         }
     }
-    found
+    // Names that begin with it, then the ones close by.
+    hits.sort_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)).then_with(|| natural_cmp(&a.2, &b.2)));
+    let entries = hits
+        .iter()
+        .take_while(|_| !cancel.load(Ordering::Relaxed))
+        .filter_map(|(.., path)| Entry::from_path(path))
+        .collect();
+    (entries, limit)
 }
 
 /// Byte range of the first case-insensitive occurrence of `needle` (already lower-case).
-fn find_ignore_case(haystack: &str, needle: &str) -> Option<(usize, usize)> {
+pub fn find_ignore_case(haystack: &str, needle: &str) -> Option<(usize, usize)> {
     if needle.is_empty() {
         return None;
     }
@@ -351,141 +338,112 @@ fn find_ignore_case(haystack: &str, needle: &str) -> Option<(usize, usize)> {
     })
 }
 
+/// How long ago: `now`, `2 min`, `3 h`, `4 d`, `3 mo`, `1 y`.
+pub fn age(t: Option<SystemTime>) -> String {
+    const UNITS: [(u64, &str); 5] = [(365 * 86400, "y"), (30 * 86400, "mo"), (86400, "d"), (3600, "h"), (60, "min")];
+    let Some(t) = t else { return "—".into() };
+    // A date in the future (another machine's clock) is as good as now.
+    let secs = SystemTime::now().duration_since(t).unwrap_or_default().as_secs();
+    match UNITS.iter().find(|(unit, _)| secs >= *unit) {
+        Some((unit, name)) => format!("{} {name}", secs / unit),
+        None => "now".into(),
+    }
+}
+
 // ── rendering ────────────────────────────────────────────────────────────────
 
-pub(super) fn render(app: &mut FmApp, window: &mut Window, cx: &mut Context<FmApp>) -> AnyElement {
+/// The line under the field.
+fn note(app: &FmApp) -> String {
+    let tab = app.tab();
+    let place = path::title_lines(app.cwd()).1;
+    let Some(search) = &tab.search else {
+        let shown = tab.visible.len();
+        if app.in_tag_view() {
+            return format!("{shown} of {} with this tag", tab.entries.len());
+        }
+        let all = tab.entries.iter().filter(|e| app.show_hidden || !e.hidden).count();
+        return format!("{shown} of {all} in this folder. Ctrl+/ looks inside folders too");
+    };
+    let Some(found) = &search.found else {
+        let what = if search.query.is_empty() { "Looks at the names in every folder inside" } else { "Looking inside" };
+        return format!("{what} {place}");
+    };
+    let count = tab.entries.len();
+    let what = if tab.entries.iter().any(|e| e.is_dir) { "item" } else { "file" };
+    let s = if count == 1 { "" } else { "s" };
+    match found.limit {
+        None => format!("{count} {what}{s} inside {place}, names only"),
+        Some(Limit::Results) => format!("The first {count} {what}s inside {place}. Type more to see fewer"),
+        Some(Limit::Visited) => {
+            format!("{count} {what}{s} among the first {} names inside {place}", fs_model::format_count(MAX_VISITED))
+        }
+    }
+}
+
+/// The filter or the search, in place of the whole header.
+pub(super) fn field(app: &FmApp, cx: &mut Context<FmApp>) -> AnyElement {
     let t = theme(cx).clone();
-    let st = &app.toolbar.filter;
-    let active = st.search_mode || st.input.read(cx).is_focused(window);
-
-    let field = div()
-        .id("filter-field")
-        .size_full()
-        .flex()
-        .items_center()
-        .gap(px(8.))
-        .px(px(10.))
-        .bg(t.bg)
-        .border_1()
-        .border_color(if active { t.accent } else { t.line })
-        .rounded(t.radius_control)
-        .font_family(t.font_mono.clone())
-        .text_size(px(12.))
-        .text_color(t.fg)
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(|app, _, window, cx| {
-                app.toolbar.filter.input.focus_handle(cx).focus(window);
-                window.prevent_default();
-            }),
-        )
-        .child(icon(Icon::Search, 14.).text_color(if st.search_mode { t.accent } else { t.fg_muted }))
-        .child(st.input.clone());
-
     div()
-        .relative()
-        .flex_none()
-        .w(px(200.))
-        .h(px(32.))
-        .child(field)
-        .when_some(results_popup(app, &t, cx), |d, popup| d.child(deferred(popup)))
+        .flex_1()
+        .min_w_0()
+        .child(
+            div()
+                .id("filter-field")
+                .w_full()
+                .flex()
+                // 39 high like a line of the mock, but with a cursor no taller than the letters.
+                .pt(px(4.))
+                .pb(px(10.))
+                .border_b_1()
+                .border_color(t.line_strong)
+                .text_size(px(theme::TEXT_TITLE))
+                .line_height(px(31.))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(t.fg_strong)
+                .child(app.toolbar.filter.input.clone()),
+        )
+        .child(ui::small(note(app), cx).mt(px(6.)).truncate())
         .into_any_element()
 }
 
-fn results_popup(app: &FmApp, t: &Theme, cx: &mut Context<FmApp>) -> Option<AnyElement> {
-    let st = &app.toolbar.filter;
-    if !st.search_mode || st.status == Status::Idle {
-        return None;
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finds_whatever_the_case() {
+        assert_eq!(find_ignore_case("x-Ray-notes.md", "ray"), Some((2, 5)));
+        assert_eq!(find_ignore_case("ключ.txt", "ЮЧ".to_lowercase().as_str()), Some((4, 8)));
+        assert_eq!(find_ignore_case("flake.nix", "qwzx"), None);
+        assert_eq!(find_ignore_case("flake.nix", ""), None);
     }
 
-    let mut rows = div()
-        .id("search-results")
-        .max_h(px(VISIBLE_ROWS * ROW_H))
-        .overflow_y_scroll()
-        .track_scroll(&st.scroll);
-    for (ix, hit) in st.results.iter().enumerate() {
-        let (start, end) = hit.matched;
-        let hover_bg = t.surface_2;
-        rows = rows.child(
-            div()
-                .id(("search-result", ix))
-                .h(px(ROW_H))
-                .flex_none()
-                .px(px(10.))
-                .flex()
-                .items_center()
-                .gap(px(10.))
-                .rounded(t.radius_control)
-                .cursor_pointer()
-                .when(st.highlight == ix, |d| d.bg(t.surface_2))
-                .hover(move |s| s.bg(hover_bg))
-                .child(icon(hit.icon, 13.).text_color(t.fg_muted))
-                .child(
-                    div()
-                        .flex()
-                        .flex_shrink()
-                        .min_w_0()
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .child(div().flex_none().child(hit.name[..start].to_string()))
-                        .child(div().flex_none().text_color(t.accent).child(hit.name[start..end].to_string()))
-                        .child(div().flex_none().child(hit.name[end..].to_string())),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(60.))
-                        .truncate()
-                        .text_size(px(11.))
-                        .text_color(t.fg_muted)
-                        .child(hit.parent.clone()),
-                )
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |app, _, window, cx| {
-                        window.prevent_default();
-                        open_result(app, ix, window, cx);
-                    }),
-                ),
-        );
+    #[test]
+    fn best_match_first() {
+        let root = std::env::temp_dir().join(format!("ashd-fm-search-{}", std::process::id()));
+        for (dir, name) in [("a/deep", "ray.rs"), ("home", "tray.nix"), ("tests", "arrays.nix"), (".git", "ray")] {
+            fs::create_dir_all(root.join(dir)).unwrap();
+            fs::write(root.join(dir).join(name), "").unwrap();
+        }
+        let run = |hidden, max| {
+            let (entries, limit) = walk(&root, "ray", hidden, max, &AtomicBool::new(false));
+            (entries.iter().map(|e| e.name.to_string()).collect::<Vec<_>>(), limit)
+        };
+        assert_eq!(run(false, 100), (vec!["ray.rs".into(), "tray.nix".into(), "arrays.nix".into()], None));
+        assert_eq!(run(true, 100).0.len(), 4);
+        assert_eq!(run(false, 2).1, Some(Limit::Visited));
+        fs::remove_dir_all(&root).unwrap();
     }
 
-    let status = match st.status {
-        Status::Running => "searching…".to_string(),
-        Status::Done { .. } if st.results.is_empty() => format!("no matches for “{}”", st.query),
-        Status::Done { truncated: true } => format!("first {} matches · refine the query", st.results.len()),
-        Status::Done { truncated: false } if st.results.len() == 1 => "1 match".to_string(),
-        _ => format!("{} matches", st.results.len()),
-    };
-
-    let panel = keep_focus(
-        div()
-            .absolute()
-            .top(px(path::POPUP_TOP))
-            .right_0()
-            .w(px(RESULTS_W))
-            .p(px(4.))
-            .flex()
-            .flex_col()
-            .bg(t.surface)
-            .border_1()
-            .border_color(t.frame)
-            .rounded(t.radius_control)
-            .occlude()
-            .font_family(t.font_mono.clone())
-            .text_size(px(12.))
-            .text_color(t.fg),
-    )
-    .when(!st.results.is_empty(), |d| d.child(rows))
-    .child(div().h(px(ROW_H)).flex_none().px(px(10.)).flex().items_center().child(label(status, cx).truncate()));
-
-    Some(
-        panel
-            .with_animation(
-                ("search-popup", st.epoch),
-                Animation::new(Duration::from_millis(theme::DUR_FAST)).with_easing(theme::ease_standard),
-                |el, delta| el.opacity(delta).top(px(path::POPUP_TOP - 4. + 4. * delta)),
-            )
-            .into_any_element(),
-    )
+    #[test]
+    fn ages() {
+        let ago = |secs| age(Some(SystemTime::now() - Duration::from_secs(secs)));
+        assert_eq!(ago(5), "now");
+        assert_eq!(ago(130), "2 min");
+        assert_eq!(ago(3 * 3600), "3 h");
+        assert_eq!(ago(4 * 86400), "4 d");
+        assert_eq!(ago(95 * 86400), "3 mo");
+        assert_eq!(ago(400 * 86400), "1 y");
+        assert_eq!(age(None), "—");
+    }
 }

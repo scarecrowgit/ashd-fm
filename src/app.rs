@@ -83,6 +83,8 @@ pub struct Tab {
     pub pending_cursor: Option<PathBuf>,
     /// …and start an inline rename on it.
     pub pending_rename: bool,
+    /// header: search inside folders. While it holds the folder, `entries` are its results.
+    pub search: Option<toolbar::SearchView>,
     generation: u64,
 }
 
@@ -105,6 +107,7 @@ impl Tab {
             scroll: UniformListScrollHandle::new(),
             pending_cursor: None,
             pending_rename: false,
+            search: None,
             generation: 0,
         }
     }
@@ -154,20 +157,29 @@ impl Tab {
         let keep = self.pending_cursor.clone().or_else(|| self.cursor_entry().map(|e| e.path.clone()));
         let needle = self.filter.to_lowercase();
         // A tag view lists what was tagged on purpose: dotfiles included.
-        let show_hidden = show_hidden || fs_model::tag_of(&self.path).is_some();
+        // header: so do the results of a search, which looked at what it was meant to.
+        let show_hidden = show_hidden || fs_model::tag_of(&self.path).is_some() || self.has_results();
         let mut vis: Vec<usize> = (0..self.entries.len())
             .filter(|ix| {
                 let e = &self.entries[*ix];
                 (show_hidden || !e.hidden) && (needle.is_empty() || e.name.to_lowercase().contains(&needle))
             })
             .collect();
-        vis.sort_by(|a, b| sort.compare(&self.entries[*a], &self.entries[*b]));
+        // header: results come with the best match first; any order but the usual one wins.
+        if !(self.has_results() && sort.key == SortKey::Name && sort.ascending) {
+            vis.sort_by(|a, b| sort.compare(&self.entries[*a], &self.entries[*b]));
+        }
         self.visible = vis;
         self.cursor = keep
             .and_then(|p| self.row_of(&p))
             .unwrap_or_else(|| self.cursor.min(self.visible.len().saturating_sub(1)));
         let present: BTreeSet<PathBuf> = self.visible_entries().map(|e| e.path.clone()).collect();
         self.selected.retain(|p| present.contains(p));
+    }
+
+    /// header: the rows are what a search found inside folders, not the folder's own.
+    pub fn has_results(&self) -> bool {
+        self.search.as_ref().is_some_and(|search| search.held.is_some())
     }
 }
 
@@ -291,6 +303,10 @@ impl FmApp {
         let path = path.into();
         let tab = self.tab_mut();
         if tab.path == path {
+            // header: from a search back to its folder.
+            if tab.search.is_some() {
+                return self.end_search(cx);
+            }
             return self.reload(cx);
         }
         tab.history.truncate(tab.history_ix + 1);
@@ -308,6 +324,7 @@ impl FmApp {
         tab.selected.clear();
         tab.anchor = None;
         tab.filter.clear();
+        tab.search = None;
         tab.pending_cursor = cursor_on;
         tab.pending_rename = false;
         toolbar::on_directory_changed(self, cx);
@@ -346,6 +363,12 @@ impl FmApp {
         if self.in_tag_view() {
             return;
         }
+        // header: up from a result is the folder it is in.
+        if self.tab().has_results()
+            && let Some(path) = self.cursor_entry().map(|e| e.path.clone())
+        {
+            return toolbar::reveal(self, path, cx);
+        }
         let from = self.tab().path.clone();
         if let Some(parent) = from.parent().map(Path::to_path_buf) {
             let tab = self.tab_mut();
@@ -363,13 +386,111 @@ impl FmApp {
 
     /// Re-read, then put the cursor on `path` (and optionally start renaming it).
     pub fn reload_and_focus(&mut self, path: PathBuf, rename: bool, cx: &mut Context<Self>) {
+        // header: `path` is in the folder; a search may not have found it.
+        self.end_search(cx);
         let tab = self.tab_mut();
         tab.pending_cursor = Some(path);
         tab.pending_rename = rename;
         self.load_active(cx);
     }
 
+    // ── header: search inside folders ────────────────────────────────────────
+    // A search puts what it found in the place of the folder's rows, so that the cursor,
+    // opening, Quick Look, the details pane and the menus need not know about it.
+
+    /// The rows come from many folders: a tag view, or the results of a search.
+    pub fn lists_many_folders(&self) -> bool {
+        self.in_tag_view() || self.tab().has_results()
+    }
+
+    /// The view the files are shown in: always the list while filtering or searching.
+    pub fn shown_view(&self) -> ViewMode {
+        if toolbar::is_finding(self) { ViewMode::List } else { self.view_mode }
+    }
+
+    /// Put the folder's own rows aside: results are on their way.
+    pub fn hold_folder(&mut self, tab_id: u64, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) else { return };
+        let cursor = tab.cursor_entry().map(|e| e.path.clone());
+        let Some(search) = tab.search.as_mut().filter(|search| search.held.is_none()) else { return };
+        search.held = Some(toolbar::HeldFolder { entries: std::mem::take(&mut tab.entries), cursor });
+        // A read of the folder that is still running must not replace the results.
+        tab.generation += 1;
+        tab.visible.clear();
+        tab.selected.clear();
+        tab.anchor = None;
+        tab.cursor = 0;
+        tab.load = LoadState::Loading;
+        tab.loading_since = Instant::now();
+        tab.found = Arc::default();
+        cx.notify();
+    }
+
+    /// `entries` are the rows now. `same`: they answer the same question as the rows before,
+    /// so the cursor and the selection stay.
+    pub fn show_found(&mut self, tab_id: u64, entries: Vec<Entry>, same: bool, cx: &mut Context<Self>) {
+        let (sort, show_hidden) = (self.sort, self.show_hidden);
+        let is_active = self.tab().id == tab_id;
+        let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) else { return };
+        if same {
+            tab.pending_cursor = tab.pending_cursor.take().or_else(|| tab.cursor_entry().map(|e| e.path.clone()));
+        } else {
+            tab.cursor = 0;
+            tab.selected.clear();
+            tab.anchor = None;
+        }
+        tab.entries = entries;
+        tab.visible.clear();
+        tab.load = LoadState::Ready;
+        tab.recompute(sort, show_hidden);
+        tab.pending_cursor = None;
+        tab.pending_rename = false;
+        if is_active {
+            let tab = self.tab();
+            tab.scroll.scroll_to_item(tab.cursor, ScrollStrategy::Top);
+            git::refresh(self, cx);
+            sidebar::on_directory_loaded(self, cx);
+            self.selection_changed(cx);
+        }
+        cx.notify();
+    }
+
+    /// Put the folder's own rows back in place of the results (the search goes on).
+    pub fn release_folder(&mut self, cx: &mut Context<Self>) {
+        let (sort, show_hidden) = (self.sort, self.show_hidden);
+        let tab = self.tab_mut();
+        let Some(held) = tab.search.as_mut().and_then(|search| search.held.take()) else { return };
+        tab.entries = held.entries;
+        tab.visible.clear();
+        tab.selected.clear();
+        tab.anchor = None;
+        tab.cursor = 0;
+        tab.load = LoadState::Ready;
+        tab.pending_cursor = held.cursor;
+        tab.recompute(sort, show_hidden);
+        tab.pending_cursor = None;
+        tab.scroll.scroll_to_item(tab.cursor, ScrollStrategy::Center);
+        self.selection_changed(cx);
+        // What was done to the results may have changed the folder.
+        self.load_active(cx);
+    }
+
+    /// Leave the search: the folder is back, with the cursor where it was.
+    pub fn end_search(&mut self, cx: &mut Context<Self>) {
+        if self.tab().search.is_none() {
+            return;
+        }
+        self.release_folder(cx);
+        self.tab_mut().search = None;
+        toolbar::on_directory_changed(self, cx);
+        cx.notify();
+    }
+
     fn load_active(&mut self, cx: &mut Context<Self>) {
+        // header: the rows are results; look for them again.
+        if self.tab().has_results() {
+            return toolbar::rerun_search(self, cx);
+        }
         let tab = self.tab_mut();
         tab.generation += 1;
         let (tab_id, generation, path) = (tab.id, tab.generation, tab.path.clone());
@@ -400,7 +521,13 @@ impl FmApp {
                 }
                 match result {
                     Ok(entries) => {
+                        // header: `visible` points into the old entries, so note now what the
+                        // cursor is on.
+                        if tab.pending_cursor.is_none() {
+                            tab.pending_cursor = tab.cursor_entry().map(|e| e.path.clone());
+                        }
                         tab.entries = entries;
+                        tab.visible.clear();
                         tab.load = LoadState::Ready;
                     }
                     Err(err) => {
@@ -459,7 +586,8 @@ impl FmApp {
             sort.ascending = !sort.ascending;
         } else {
             sort.key = key;
-            sort.ascending = true;
+            // header: the biggest and the newest first, names and kinds from A to Z.
+            sort.ascending = matches!(key, SortKey::Name | SortKey::Type);
         }
         self.set_sort(sort, cx);
     }
@@ -467,6 +595,10 @@ impl FmApp {
     pub fn set_show_hidden(&mut self, show: bool, cx: &mut Context<Self>) {
         self.show_hidden = show;
         self.set_sort(self.sort, cx);
+        // header: hidden files are not among the results; look again.
+        if self.tab().has_results() {
+            self.load_active(cx);
+        }
     }
 
     pub fn set_view_mode(&mut self, mode: ViewMode, cx: &mut Context<Self>) {
@@ -620,7 +752,7 @@ impl FmApp {
     // ── action handlers owned by the shell ───────────────────────────────────
 
     fn step(&self) -> isize {
-        match self.view_mode {
+        match self.shown_view() {
             ViewMode::List => 1,
             ViewMode::Grid => self.files.grid_columns.max(1) as isize,
         }
@@ -647,7 +779,7 @@ impl FmApp {
     }
 
     fn act_move_left(&mut self, _: &MoveLeft, _: &mut Window, cx: &mut Context<Self>) {
-        if self.view_mode == ViewMode::Grid || self.quicklook.is_open() {
+        if self.shown_view() == ViewMode::Grid || self.quicklook.is_open() {
             self.move_cursor(-1, cx)
         } else {
             self.go_parent(cx)
@@ -655,7 +787,7 @@ impl FmApp {
     }
 
     fn act_move_right(&mut self, _: &MoveRight, _: &mut Window, cx: &mut Context<Self>) {
-        if self.view_mode == ViewMode::Grid || self.quicklook.is_open() {
+        if self.shown_view() == ViewMode::Grid || self.quicklook.is_open() {
             self.move_cursor(1, cx)
         } else if self.cursor_entry().is_some_and(|e| e.is_dir) {
             self.open_cursor(cx)
@@ -780,7 +912,8 @@ impl Render for FmApp {
             }))
             .on_action(cx.listener(|this, _: &OpenTerminal, _, cx| {
                 // In a tag view: the folder of the item under the cursor.
-                let dir = match this.real_cwd() {
+                // header: the same for the results of a search.
+                let dir = match this.real_cwd().filter(|_| !this.tab().has_results()) {
                     Some(dir) => Some(dir.to_path_buf()),
                     None => this.cursor_entry().and_then(|e| e.path.parent().map(Path::to_path_buf)),
                 };

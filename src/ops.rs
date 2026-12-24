@@ -235,8 +235,8 @@ pub fn open_external(path: &Path, _cx: &mut App) {
 }
 
 fn reload_if_showing(app: &mut FmApp, dirs: &[&Path], cx: &mut Context<FmApp>) {
-    // A tag view lists items from anywhere: any change may affect it.
-    if app.in_tag_view() || dirs.contains(&app.cwd()) {
+    // A tag view or a search lists items from anywhere: any change may affect it.
+    if app.lists_many_folders() || dirs.contains(&app.cwd()) {
         app.reload(cx);
     }
 }
@@ -454,7 +454,7 @@ fn finish_job(app: &mut FmApp, job: Job, result: Result<Outcome, Stop>, cx: &mut
         Err(Stop::Cancelled) => overlays::toast(app, format!("{} cancelled", kind.noun()), cx),
         Err(Stop::Failed(message)) => overlays::toast_error(app, format!("{} failed · {message}", kind.noun()), cx),
     }
-    if app.in_tag_view() || job.touches(app.cwd()) {
+    if app.lists_many_folders() || job.touches(app.cwd()) {
         app.reload(cx);
     }
 }

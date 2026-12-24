@@ -86,6 +86,8 @@ pub struct TextInput {
     marked_range: Option<Range<usize>>,
     last_layout: Option<ShapedLine>,
     last_bounds: Option<Bounds<Pixels>>,
+    /// header: how far a text wider than the field is moved to the left.
+    scroll: Pixels,
     is_selecting: bool,
 }
 
@@ -101,6 +103,7 @@ impl TextInput {
             marked_range: None,
             last_layout: None,
             last_bounds: None,
+            scroll: px(0.),
             is_selecting: false,
         }
     }
@@ -579,9 +582,9 @@ impl Element for TextElement {
         let style = window.text_style();
 
         let t = theme(cx);
-        let (accent, muted) = (t.accent, t.fg_muted);
+        let (accent, subtle) = (t.accent, t.fg_subtle);
         let (display_text, text_color) = if content.is_empty() {
-            (input.placeholder.clone(), muted)
+            (input.placeholder.clone(), subtle)
         } else {
             (content, style.color)
         };
@@ -627,6 +630,11 @@ impl Element for TextElement {
             .shape_line(display_text, font_size, &runs, None);
 
         let cursor_pos = line.x_for_index(cursor);
+        // header: keep the cursor in view; no blank after the end of the text.
+        let room = (bounds.size.width - px(2.)).max(px(0.));
+        let scroll = input.scroll.min(cursor_pos).max(cursor_pos - room).min((line.width - room).max(px(0.)));
+        let bounds = Bounds::new(point(bounds.left() - scroll, bounds.top()), bounds.size);
+        self.input.update(cx, |input, _| input.scroll = scroll);
         let (selection, cursor) = if selected_range.is_empty() {
             (
                 None,
@@ -683,6 +691,8 @@ impl Element for TextElement {
             window.paint_quad(selection)
         }
         let line = prepaint.line.take().unwrap();
+        let scroll = self.input.read(cx).scroll;
+        let bounds = Bounds::new(point(bounds.left() - scroll, bounds.top()), bounds.size);
         line.paint(bounds.origin, window.line_height(), window, cx)
             .unwrap();
 

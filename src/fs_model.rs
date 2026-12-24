@@ -231,11 +231,12 @@ impl SortSpec {
         let by_name = || natural_cmp(&a.name, &b.name);
         let ord = match self.key {
             SortKey::Name => by_name(),
-            SortKey::Size => a.size.cmp(&b.size).then_with(by_name),
-            SortKey::Modified => a.modified.cmp(&b.modified).then_with(by_name),
-            SortKey::Type => a.extension().unwrap_or("").cmp(b.extension().unwrap_or("")).then_with(by_name),
+            SortKey::Size => a.size.cmp(&b.size),
+            SortKey::Modified => a.modified.cmp(&b.modified),
+            SortKey::Type => a.extension().unwrap_or("").cmp(b.extension().unwrap_or("")),
         };
-        if self.ascending { ord } else { ord.reverse() }
+        // header: what is equal stays in order of name, also when the order is turned over.
+        if self.ascending { ord } else { ord.reverse() }.then_with(by_name)
     }
 }
 
