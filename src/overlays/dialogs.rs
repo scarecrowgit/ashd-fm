@@ -274,6 +274,13 @@ pub(super) fn render_conflict(app: &FmApp, window: &mut Window, cx: &mut Context
                 ),
             );
         }
+        let stop_link = |cx: &mut Context<FmApp>| {
+            link("conflict-stop", stop, cx)
+                .flex_none()
+                .on_click(cx.listener(|app, _, window, cx| stop_job(app, window, cx)))
+        };
+        // In a small window the link has no room beside the buttons.
+        let narrow = f32::from(window.viewport_size().width) < 580.;
         // A folder is not replaced by a folder: what is inside goes into it.
         let merge = conflict.src.is_dir && conflict.dst.is_dir;
         let answer = |id: &'static str, text: &'static str, kind: ButtonKind, resolution: Resolution, cx: &mut Context<FmApp>| {
@@ -283,7 +290,6 @@ pub(super) fn render_conflict(app: &FmApp, window: &mut Window, cx: &mut Context
         content = content.child(
             div()
                 .flex()
-                .flex_wrap()
                 .items_center()
                 .gap(px(8.))
                 .mt(px(18.))
@@ -300,13 +306,12 @@ pub(super) fn render_conflict(app: &FmApp, window: &mut Window, cx: &mut Context
                     button("conflict-rename", "Rename", ButtonKind::Secondary, cx)
                         .on_click(cx.listener(|app, _, window, cx| start_rename(app, window, cx))),
                 )
-                .child(
-                    link("conflict-stop", stop, cx)
-                        .flex_none()
-                        .ml_auto()
-                        .on_click(cx.listener(|app, _, window, cx| stop_job(app, window, cx))),
-                ),
+                .child(div().flex_1())
+                .children((!narrow).then(|| stop_link(cx))),
         );
+        if narrow {
+            content = content.child(div().flex().mt(px(16.)).child(stop_link(cx)));
+        }
     }
 
     // While the name is being edited the letter keys belong to the text field.

@@ -42,17 +42,18 @@ fn own_program(file_type: FileType, caps: &Caps) -> Option<AppChoice> {
     }
 }
 
+/// `nvim`, which the desktop calls "Neovim wrapper" or so; otherwise the desktop's name.
+pub(super) fn short_name(app: &AppChoice) -> &str {
+    ["nvim", "imv"].into_iter().find(|program| runs(&app.exec, program)).unwrap_or(&app.name)
+}
+
 /// `Open in nvim`, `Open in Zed`, or `Open` when no program is named.
 fn label_for(file_type: FileType, default: Option<&AppChoice>, caps: &Caps) -> String {
     if !is_named(file_type) {
         return "Open".into();
     }
     match default {
-        // The desktop calls it "Neovim wrapper" or so.
-        Some(app) => {
-            let ours = ["nvim", "imv"].into_iter().find(|program| runs(&app.exec, program));
-            format!("Open in {}", ours.unwrap_or(&app.name))
-        }
+        Some(app) => format!("Open in {}", short_name(app)),
         None => own_program(file_type, caps).map_or("Open".into(), |app| format!("Open in {}", app.name)),
     }
 }

@@ -423,12 +423,20 @@ fn render_toast(app: &FmApp, window: &Window, cx: &mut Context<FmApp>) -> Option
 
     // Beside the jobs card where there is room for both.
     let beside = jobs_card_visible(app) && f32::from(window.viewport_size().width) >= 900.;
-    let left = if beside { JOBS_LEFT + JOBS_W + 12. } else { 0. };
+    // Over the files, clear of the buttons of the details pane, where that leaves enough room.
+    let columns = app.columns(window);
+    let (sidebar, pane) = match app.space.is_open() {
+        true => (0., 0.),
+        false => (columns.sidebar.unwrap_or(0.), columns.pane.unwrap_or(0.)),
+    };
+    let left = if beside { JOBS_LEFT + JOBS_W + 12. } else { sidebar };
+    let fits = f32::from(window.viewport_size().width) - left - pane >= TOAST_ROOM;
+    let right = if fits { pane } else { 0. };
     Some(
         div()
             .absolute()
             .left(px(left))
-            .right_0()
+            .right(px(right))
             .bottom(px(bottom))
             .flex()
             .justify_center()
@@ -441,6 +449,9 @@ fn render_toast(app: &FmApp, window: &Window, cx: &mut Context<FmApp>) -> Option
             .into_any_element(),
     )
 }
+
+/// Width that shows the usual toast with its two links whole.
+const TOAST_ROOM: f32 = 340.;
 
 /// The jobs card: 440 wide, 24 from the left edge of the window.
 const JOBS_W: f32 = 440.;

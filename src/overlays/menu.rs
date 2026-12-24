@@ -365,7 +365,7 @@ fn sub_rows(menu: &Menu, kind: SubKind) -> Vec<Row> {
                 .iter()
                 .enumerate()
                 .map(|(ix, app)| {
-                    let item = Item::plain(app.name.clone(), Cmd::OpenWith(ix));
+                    let item = Item::plain(opener::short_name(app).to_string(), Cmd::OpenWith(ix));
                     Row::Item(if app.is_default { item.hint("default") } else { item })
                 })
                 .collect();

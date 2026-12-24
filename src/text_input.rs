@@ -217,7 +217,12 @@ impl TextInput {
         self.select_to(self.next_boundary(self.cursor_offset()), cx);
     }
 
+    /// With all of the editable part selected already (a rename starts so), the protected end of
+    /// the text is given free too: this is how the extension of a file can be changed.
     fn select_all(&mut self, _: &SelectAll, _: &mut Window, cx: &mut Context<Self>) {
+        if self.selected_range == (0..self.editable_len()) {
+            self.protected_suffix = 0;
+        }
         self.move_to(0, cx);
         self.select_to(self.editable_len(), cx)
     }
