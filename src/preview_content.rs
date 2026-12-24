@@ -683,7 +683,7 @@ static SHELL: Lang = Lang {
     keywords: &[
         "if", "then", "else", "elif", "fi", "for", "while", "until", "do", "done", "case", "esac", "in", "function",
         "return", "exit", "local", "export", "readonly", "declare", "set", "unset", "source", "alias", "echo", "cd",
-        "exec", "eval", "trap", "shift", "break", "continue", "begin", "end", "switch", "true", "false",
+        "exec", "eval", "trap", "shift", "break", "continue", "begin", "end", "true", "false",
     ],
     line_comments: &["#"],
     quotes: Q_SHELL,

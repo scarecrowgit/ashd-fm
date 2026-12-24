@@ -4,7 +4,8 @@ A keyboard-first file manager for Wayland, written in Rust with [GPUI](https://g
 Part of a niri desktop rice; two themes (Lumen, Ash).
 
 - list and grid views, tabs, live filter, recursive search, editable path bar with autocomplete
-- preview pane and Quick Look (`space`): syntax-highlighted text, rendered Markdown, images, archives
+- details pane (`z`) and Quick Look (`space`): syntax-highlighted text, rendered Markdown, images,
+  archives, and in a git repository what changed in the file since the last commit
 - copy / move / link jobs with progress, pause, conflict dialog and undo; trash; inline rename
 - extract archives in place (`e` or the context menu): zip, tar.*, single `.gz/.xz/.zst/.bz2`,
   and 7z / rar when `7z`, `bsdtar` or `unrar` is installed

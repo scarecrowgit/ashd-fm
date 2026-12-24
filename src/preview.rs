@@ -35,7 +35,7 @@ use crate::{
     preview_content::{self, ArchiveEntry, FolderGit, Line, PreviewBody, PreviewData, Syn, count},
     quicklook,
     theme::{self, Theme, theme},
-    ui::{self, ButtonKind, TextTip, button_small, num, small},
+    ui::{self, ButtonKind, button_small, num, small},
 };
 
 /// Padding left and right of everything in the pane.
@@ -304,7 +304,6 @@ fn actions(app: &FmApp, data: &PreviewData, cx: &mut Context<FmApp>) -> Div {
         .child(div().flex_1())
         .child(
             ui::icon_button("preview-more", Icon::More, cx)
-                .tooltip(|_, cx| cx.new(|_| TextTip("More".into())).into())
                 .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
                     let target = MenuTarget::Entry(entry.path.clone());
                     overlays::open_context_menu(this, target, ev.position(), window, cx)

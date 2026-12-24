@@ -341,7 +341,13 @@ pub fn note(path: &Path, is_dir: bool) -> Option<String> {
         run_with_timeout("git", &all, NOTE_TIMEOUT)
     };
     let status = run(&["status", "--porcelain=v2", "--branch", "-z"])?;
-    let mut changes = parse_changes(&status, is_dir);
+    // Paths in the status start at the root of the repository.
+    let folder = (is_dir && name != ".").then(|| {
+        let args = [OsStr::new("-C"), dir.as_os_str(), OsStr::new("rev-parse"), OsStr::new("--show-prefix")];
+        let prefix = run_with_timeout("git", &args, NOTE_TIMEOUT).unwrap_or_default();
+        format!("{}{}/", prefix.trim_end_matches('\n'), name.to_string_lossy())
+    });
+    let mut changes = parse_changes(&status, is_dir, folder.as_deref());
     if changes.changed || changes.staged_new {
         changes.lines = run(&["diff", "--numstat", "--no-ext-diff", "--no-textconv", "HEAD"])
             .and_then(|out| parse_numstat(&out));
@@ -349,8 +355,9 @@ pub fn note(path: &Path, is_dir: bool) -> Option<String> {
     note_text(&changes, is_dir)
 }
 
-/// Reads `git status --porcelain=v2 --branch -z -- <one path>`.
-fn parse_changes(status: &str, is_dir: bool) -> Changes {
+/// Reads `git status --porcelain=v2 --branch -z -- <one path>`. `folder`: that path from the
+/// root of the repository, with a slash at the end, when it is a folder in one.
+fn parse_changes(status: &str, is_dir: bool, folder: Option<&str>) -> Changes {
     let mut changes = Changes::default();
     let (mut oid, mut known, mut added) = ("", 0, 0);
     let mut records = status.split('\0');
@@ -372,9 +379,11 @@ fn parse_changes(status: &str, is_dir: bool) -> Changes {
                 added += (xy_status(rest) == GitStatus::Added || rest.starts_with("AM")) as usize;
             }
             "u" => changes.conflict = true,
-            // A folder git knows nothing in is reported as `folder/`, else each new thing in it.
-            "?" if is_dir && !rest.ends_with('/') => changes.new_inside += 1,
-            "?" => changes.untracked = true,
+            // A folder git knows nothing in is one record, for itself or for a folder it is in.
+            "?" if !is_dir || (rest.ends_with('/') && folder.is_some_and(|f| f.starts_with(rest))) => {
+                changes.untracked = true
+            }
+            "?" => changes.new_inside += 1,
             _ => {}
         }
     }

@@ -426,10 +426,6 @@ pub fn render(app: &mut FmApp, window: &mut Window, cx: &mut Context<FmApp>) -> 
         (None, None) => (Icon::Folder, app.tab().title().into(), SharedString::default()),
     };
     let kind = cursor.as_ref().map(|e| primary_kind(e, app.preview.data.as_deref()));
-    let tool = |id: &'static str, ic: Icon, tip: &'static str| {
-        ui::icon_button(id, ic, cx).tooltip(move |_, cx| cx.new(|_| TextTip(tip.into())).into())
-    };
-    let full_tip = if app.quicklook.fullscreen { "Smaller" } else { "Full window" };
     let header = div()
         .h(px(HEADER_H))
         .flex_none()
@@ -451,15 +447,16 @@ pub fn render(app: &mut FmApp, window: &mut Window, cx: &mut Context<FmApp>) -> 
             ))
         }))
         .child(
-            tool("ql-copy-path", Icon::Copy, "Copy path")
+            ui::icon_button("ql-copy-path", Icon::Copy, cx)
+                .tooltip(|_, cx| cx.new(|_| TextTip("Copy path".into())).into())
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.copy_path_to_clipboard(cx))),
         )
         .child(
-            tool("ql-fullscreen", Icon::Fullscreen, full_tip)
+            ui::icon_button("ql-fullscreen", Icon::Fullscreen, cx)
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| toggle_fullscreen(this, cx))),
         )
         .child(
-            tool("ql-close", Icon::Close, "Close")
+            ui::icon_button("ql-close", Icon::Close, cx)
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| close(this, cx))),
         );
 
@@ -519,17 +516,21 @@ pub fn render(app: &mut FmApp, window: &mut Window, cx: &mut Context<FmApp>) -> 
         .w(px(panel_w))
         .h(px(panel_h))
         .occlude()
-        .flex()
-        .flex_col()
-        .bg(t.surface)
-        .border_1()
-        .border_color(t.frame)
-        .rounded(t.radius_panel)
         .opacity(opacity)
-        .child(header)
-        .child(body)
-        .child(footer)
-        .child(ui::lit_edge(f32::from(t.radius_panel), cx));
+        .child(
+            div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .bg(t.surface)
+                .border_1()
+                .border_color(t.frame)
+                .rounded(t.radius_panel)
+                .child(header)
+                .child(body)
+                .child(footer),
+        )
+        .child(ui::lit_rim(f32::from(t.radius_panel), cx));
 
     let scrim = t.scrim();
     Some(
@@ -577,15 +578,15 @@ fn note(text: impl Into<SharedString>, t: &Theme) -> AnyElement {
         .into_any_element()
 }
 
-/// A sentence and rows 34 high under it: folders and archives.
-fn listing(summary: SharedString, line: Option<Div>, rows: impl IntoElement, t: &Theme) -> AnyElement {
+/// Rows 34 high with a sentence above them: folders and archives.
+fn listing(summary: Option<SharedString>, line: Option<Div>, rows: impl IntoElement, t: &Theme) -> AnyElement {
     div()
         .size_full()
         .flex()
         .flex_col()
         .pt(px(24.))
         .px(px(28.))
-        .child(div().flex_none().mb(px(16.)).truncate().text_color(t.fg_muted).child(summary))
+        .children(summary.map(|text| div().flex_none().mb(px(16.)).truncate().text_color(t.fg_muted).child(text)))
         .children(line.map(|line| line.mb(px(18.))))
         .child(rows)
         .into_any_element()
@@ -594,15 +595,16 @@ fn listing(summary: SharedString, line: Option<Div>, rows: impl IntoElement, t: 
 // folder ─────────────────────────────────────────────────────────────────────
 
 fn folder_body(data: &Arc<PreviewData>, shown: usize, ql: &QuickLookState, t: &Theme) -> AnyElement {
+    // Only what the header does not say already.
     let hidden = data.entry.child_count.unwrap_or(0).saturating_sub(data.folder_total);
-    let mut summary = count(data.folder_total, "item");
+    let mut facts = Vec::new();
     if hidden > 0 {
-        summary += &format!(" and {} hidden", fs_model::format_count(hidden));
+        facts.push(format!("{} hidden", fs_model::format_count(hidden)));
     }
     if data.folder_total > shown {
-        summary += &format!(", the first {} are here", fs_model::format_count(shown));
+        facts.push(format!("the first {} are here", fs_model::format_count(shown)));
     }
-    summary.push('.');
+    let summary = (!facts.is_empty()).then(|| format!("{}, {}.", count(data.folder_total, "item"), facts.join(", ")).into());
     let rows = {
         let (data, t) = (data.clone(), t.clone());
         uniform_list("ql-folder", shown, move |range, _window, _cx| {
@@ -629,7 +631,7 @@ fn folder_body(data: &Arc<PreviewData>, shown: usize, ql: &QuickLookState, t: &T
         .w_full()
         .pb(px(24.))
     };
-    listing(summary.into(), None, rows, t)
+    listing(summary, None, rows, t)
 }
 
 // code / text ────────────────────────────────────────────────────────────────
@@ -639,7 +641,8 @@ fn text_body(data: &Arc<PreviewData>, ql: &QuickLookState, t: &Theme) -> AnyElem
     uniform_list("ql-text", count, move |range, _window, _cx| range.map(&row).collect())
         .track_scroll(ql.list_scroll.clone())
         .size_full()
-        .py(px(22.))
+        // 22, but `uniform_list` counts the padding above its rows twice.
+        .py(px(11.))
         .px(px(12.))
         .into_any_element()
 }
@@ -835,7 +838,7 @@ fn archive_body(
         .w_full()
         .pb(px(24.))
     };
-    listing(summary.clone(), ratio.map(|ratio| ui::share_line(ratio, cx)), tree, t)
+    listing(Some(summary.clone()), ratio.map(|ratio| ui::share_line(ratio, cx)), tree, t)
 }
 
 // other ──────────────────────────────────────────────────────────────────────
