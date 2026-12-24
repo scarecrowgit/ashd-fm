@@ -19,6 +19,7 @@ mod preview;
 mod preview_content;
 mod quicklook;
 mod sidebar;
+mod space;
 mod text_input;
 mod theme;
 mod toolbar;
