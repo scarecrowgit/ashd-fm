@@ -11,8 +11,9 @@
 
 mod dialogs;
 mod menu;
+pub mod opener;
 
-use std::{path::PathBuf, time::Duration};
+use std::{collections::HashMap, path::PathBuf, time::Duration};
 
 use gpui::{
     Animation, AnimationExt, AnyElement, App, Context, Div, ElementId, Entity, FocusHandle, FontWeight,
@@ -121,6 +122,8 @@ pub struct OverlaysState {
     focus: FocusHandle,
     menu: Option<menu::Menu>,
     caps: menu::Caps,
+    /// Default applications that were looked up, by extension (see opener.rs).
+    defaults: HashMap<String, Option<menu::AppChoice>>,
     key_hints: bool,
     confirm: Option<Vec<PathBuf>>,
     properties: Option<dialogs::Properties>,
@@ -142,6 +145,7 @@ impl OverlaysState {
             focus: cx.focus_handle(),
             menu: None,
             caps: menu::Caps::default(),
+            defaults: HashMap::new(),
             key_hints: false,
             confirm: None,
             properties: None,
@@ -341,12 +345,6 @@ pub fn show_toast(app: &mut FmApp, toast: Toast, cx: &mut Context<FmApp>) {
 /// Start the user's terminal (`$TERMINAL`, else the first one installed) in `dir`.
 pub fn open_terminal(app: &mut FmApp, dir: &std::path::Path, cx: &mut Context<FmApp>) {
     menu::open_terminal(app, dir, cx);
-}
-
-/// Open a file the way `Enter` does: text in nvim and pictures in imv when they are installed,
-/// unless the user chose another default application; everything else with the default one.
-pub fn open_file(app: &mut FmApp, path: &std::path::Path, cx: &mut Context<FmApp>) {
-    menu::open_file(app, path, cx);
 }
 
 /// Say that `count` paths are on the clipboard now.
@@ -708,7 +706,7 @@ fn render_key_hints(app: &FmApp, window: &Window, cx: &mut Context<FmApp>) -> Op
         .id("keys-grid")
         .flex()
         .items_start()
-        .gap(px(40.))
+        .gap(px(if columns == 3 { 40. } else { 20. }))
         // What is left of the window after the title and the padding.
         .max_h(px((f32::from(view.height) - 24. - 28. - 41. - 48.).max(120.)))
         .overflow_y_scroll();

@@ -128,29 +128,12 @@ impl Entry {
         })
     }
 
-    /// `name/` for folders, plain name otherwise (SPEC §4.3).
-    pub fn display_name(&self) -> SharedString {
-        if self.is_dir { format!("{}/", self.name).into() } else { self.name.clone() }
-    }
-
-    /// Size column text: bytes for files, item count for folders, `—` when unknown.
-    pub fn size_label(&self) -> String {
-        if self.is_dir {
-            match self.child_count {
-                Some(n) => format!("{n}"),
-                None => "—".into(),
-            }
-        } else {
-            format_size(self.size)
-        }
-    }
-
     /// Size column of the list: `6.8K` for files, `6 items` for folders, `—` when unknown.
     pub fn list_size(&self) -> String {
         match self.child_count {
             _ if !self.is_dir => format_size(self.size),
             Some(1) => "1 item".into(),
-            Some(n) => format!("{n} items"),
+            Some(n) => format!("{} items", format_count(n)),
             None => "—".into(),
         }
     }

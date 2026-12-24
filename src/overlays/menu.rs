@@ -17,7 +17,7 @@ use gpui::{
 
 use super::{
     Layer, MenuActivate, MenuDown, MenuLeft, MenuRight, MenuTarget, MenuUp, Toast, confirm_delete, dialogs,
-    modal_layer, refocus, set_tag, show_toast, toast, toast_error,
+    modal_layer, opener, refocus, set_tag, show_toast, toast, toast_error,
 };
 use crate::{
     actions,
@@ -135,11 +135,18 @@ enum Row {
 /// An application offered by "Open with".
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct AppChoice {
-    name: String,
+    pub(super) name: String,
     /// `Exec=` line of the desktop entry (with field codes).
-    exec: String,
-    terminal: bool,
-    is_default: bool,
+    pub(super) exec: String,
+    pub(super) terminal: bool,
+    pub(super) is_default: bool,
+}
+
+impl AppChoice {
+    /// A program that is started by its name.
+    pub(super) fn new(program: &str, terminal: bool) -> Self {
+        AppChoice { name: program.into(), exec: format!("{program} %f"), terminal, is_default: false }
+    }
 }
 
 struct Sub {
@@ -172,9 +179,9 @@ pub(super) struct Menu {
 #[derive(Clone, Debug, Default)]
 pub(super) struct Caps {
     pub(super) tar: bool,
-    terminal: Option<String>,
-    nvim: bool,
-    imv: bool,
+    pub(super) terminal: Option<String>,
+    pub(super) nvim: bool,
+    pub(super) imv: bool,
 }
 
 pub(super) fn detect_caps(cx: &mut Context<FmApp>) {
@@ -205,44 +212,38 @@ fn find_terminal() -> Option<String> {
         .find(|program| on_path(program).is_some())
 }
 
-/// The program a file opens in by its type: text in nvim, pictures in imv. `None` when that
-/// program is missing or the type has none.
-fn program_for(path: &Path, caps: &Caps) -> Option<AppChoice> {
-    let choice = |name: &str, terminal: bool| {
-        Some(AppChoice { name: name.into(), exec: format!("{name} %f"), terminal, is_default: false })
-    };
-    match FileType::from_name(&ops::name_of(path), false) {
-        FileType::Text | FileType::Code | FileType::Markdown if caps.nvim && caps.terminal.is_some() => {
-            choice("nvim", true)
-        }
-        FileType::Image if caps.imv => choice("imv", false),
-        _ => None,
-    }
-}
-
 /// First item of a file's menu, named after what happens.
-fn open_item(path: &Path, is_dir: bool, picking: bool, caps: &Caps) -> Item {
+/// `open`: what opening a file says (`opener::label`).
+fn open_item(path: &Path, is_dir: bool, picking: bool, open: &SharedString) -> Item {
     if is_dir {
         return Item::new(Icon::Folder, "Open", Cmd::Open).hint("Enter");
     }
     if picking {
         return Item::new(Icon::Check, "Choose", Cmd::Open).hint("Enter");
     }
-    if ops::extract::is_archive(path) {
+    if ops::extract::detect(&ops::name_of(path)).is_some() {
         return Item::new(Icon::Download, "Extract here", Cmd::Extract).hint("E");
     }
-    match program_for(path, caps) {
-        Some(program) => {
-            let ic = if program.terminal { Icon::Terminal } else { Icon::Image };
-            Item::new(ic, format!("Open in {}", program.name), Cmd::Open).hint("Enter")
-        }
-        None => Item::new(FileType::from_name(&ops::name_of(path), false).icon(), "Open", Cmd::Open).hint("Enter"),
-    }
+    let ic = match open.as_ref() {
+        "Open" => FileType::from_name(&ops::name_of(path), false).icon(),
+        "Open in nvim" => Icon::Terminal,
+        "Open in imv" => Icon::Image,
+        _ => Icon::Window,
+    };
+    Item::new(ic, open.clone(), Cmd::Open).hint("Enter")
 }
 
-fn file_rows(path: &Path, is_dir: bool, pinned: bool, picking: bool, cwd: Option<&Path>, caps: &Caps) -> Vec<Row> {
+fn file_rows(
+    path: &Path,
+    is_dir: bool,
+    pinned: bool,
+    picking: bool,
+    open: &SharedString,
+    cwd: Option<&Path>,
+    caps: &Caps,
+) -> Vec<Row> {
     let mut rows = vec![
-        Row::Item(open_item(path, is_dir, picking, caps)),
+        Row::Item(open_item(path, is_dir, picking, open)),
         Row::Item(Item::new(Icon::Window, "Open with", Cmd::Sub(SubKind::OpenWith)).disabled(is_dir)),
         Row::Item(Item::new(Icon::Fullscreen, "Quick Look", Cmd::QuickLook).hint("Space")),
         Row::Sep,
@@ -421,7 +422,15 @@ pub(super) fn open(
             let known = app.tab().entries.iter().find(|e| e.path == path).map(|e| e.is_dir);
             let is_dir = known.unwrap_or_else(|| path.is_dir());
             let pinned = crate::sidebar::is_pinned(app, &path);
-            let rows = file_rows(&path, is_dir, pinned, app.picker.is_some(), app.real_cwd(), &caps);
+            let rows = file_rows(
+                &path,
+                is_dir,
+                pinned,
+                app.picker.is_some(),
+                &opener::label(app, &path),
+                app.real_cwd(),
+                &caps,
+            );
             (vec![path], is_dir, rows)
         }
         MenuTarget::Pinned(path) => (vec![path], true, pinned_rows(app)),
@@ -458,12 +467,19 @@ pub(super) fn open(
         hover_token: 0,
     });
     if let Some(path) = lookup {
-        let task = cx.background_spawn(async move { resolve_apps(&path) });
+        let task = cx.background_spawn({
+            let path = path.clone();
+            async move { resolve_apps(&path) }
+        });
         cx.spawn(async move |this, cx| {
             let apps = task.await;
             this.update(cx, |app, cx| {
+                opener::found_default(app, &path, apps.iter().find(|a| a.is_default).cloned(), cx);
+                let (open, picking) = (opener::label(app, &path), app.picker.is_some());
                 if let Some(menu) = app.overlays.menu.as_mut().filter(|m| m.seq == seq) {
-                    name_default(menu, &apps);
+                    if let Some(Row::Item(first)) = menu.rows.first_mut() {
+                        *first = open_item(&path, false, picking, &open);
+                    }
                     menu.apps = Some(apps);
                     cx.notify();
                 }
@@ -474,20 +490,6 @@ pub(super) fn open(
     }
     refocus(app, window);
     cx.notify();
-}
-
-/// "Open in nvim" is what Enter does only while the user has no other default application for
-/// such files: when there is one, the item is called after it.
-fn name_default(menu: &mut Menu, apps: &[AppChoice]) {
-    let Some(default) = apps.iter().find(|a| a.is_default) else { return };
-    let Some(Row::Item(item)) = menu.rows.first_mut() else { return };
-    if matches!(item.cmd, Cmd::Open)
-        && let Some(ours) = item.label.strip_prefix("Open in ")
-        && !runs(&default.exec, ours)
-    {
-        item.label = format!("Open in {}", default.name).into();
-        item.lead = Lead::Icon(Icon::Window);
-    }
 }
 
 // ── interaction ──────────────────────────────────────────────────────────────
@@ -639,7 +641,7 @@ fn run(app: &mut FmApp, cmd: Cmd, menu: Menu, window: &mut Window, cx: &mut Cont
                 if menu.is_dir {
                     app.navigate(path, cx);
                 } else if !crate::picker::on_open_file(app, path.clone(), cx) {
-                    open_file(app, &path, cx);
+                    opener::open(app, &path, cx);
                 }
             }
         }
@@ -729,26 +731,8 @@ fn aim(app: &mut FmApp, path: Option<PathBuf>, cx: &mut Context<FmApp>) -> bool 
     true
 }
 
-/// See [`super::open_file`].
-pub(super) fn open_file(app: &mut FmApp, path: &Path, cx: &mut Context<FmApp>) {
-    let Some(program) = program_for(path, &app.overlays.caps) else {
-        return ops::open_external(path, cx);
-    };
-    let path = path.to_path_buf();
-    let task = cx.background_spawn({
-        let path = path.clone();
-        async move { file_mime(&path).and_then(|mime| default_app(&mime)) }
-    });
-    cx.spawn(async move |this, cx| {
-        let default = task.await;
-        this.update(cx, |app, cx| launch(app, &default.unwrap_or(program), &path, cx))
-        .ok();
-    })
-    .detach();
-}
-
 /// An `Exec=` line starts `program`, itself or inside a terminal (`kitty -e nvim %F`).
-fn runs(exec: &str, program: &str) -> bool {
+pub(super) fn runs(exec: &str, program: &str) -> bool {
     split_exec(exec).iter().any(|word| word.rsplit('/').next() == Some(program))
 }
 
@@ -770,7 +754,7 @@ pub(super) fn open_terminal(app: &mut FmApp, dir: &Path, cx: &mut Context<FmApp>
     }
 }
 
-fn launch(app: &mut FmApp, choice: &AppChoice, path: &Path, cx: &mut Context<FmApp>) {
+pub(super) fn launch(app: &mut FmApp, choice: &AppChoice, path: &Path, cx: &mut Context<FmApp>) {
     let mut argv = expand_exec(&choice.exec, path);
     if choice.terminal {
         let Some(terminal) = app.overlays.caps.terminal.clone() else {
@@ -908,7 +892,7 @@ fn parse_desktop(text: &str, mime: &str) -> Option<(AppChoice, bool)> {
     Some((AppChoice { name: name?, exec: exec?, terminal, is_default: false }, handles && !hidden))
 }
 
-fn file_mime(path: &Path) -> Option<String> {
+pub(super) fn file_mime(path: &Path) -> Option<String> {
     command_line("xdg-mime", &["query".as_ref(), "filetype".as_ref(), path.as_os_str()])
 }
 
@@ -917,7 +901,7 @@ fn default_id(mime: &str) -> Option<String> {
     command_line("xdg-mime", &["query".as_ref(), "default".as_ref(), mime.as_ref()])
 }
 
-fn default_app(mime: &str) -> Option<AppChoice> {
+pub(super) fn default_app(mime: &str) -> Option<AppChoice> {
     let id = default_id(mime)?;
     let text = data_dirs().iter().find_map(|dir| fs::read_to_string(dir.join("applications").join(&id)).ok())?;
     parse_desktop(&text, mime).map(|(app, _)| app)
@@ -1020,12 +1004,7 @@ fn resolve_apps(path: &Path) -> Vec<AppChoice> {
         found = usual
             .into_iter()
             .filter(|(program, _)| on_path(program).is_some())
-            .map(|(program, terminal)| AppChoice {
-                name: program.to_string(),
-                exec: format!("{program} %f"),
-                terminal,
-                is_default: false,
-            })
+            .map(|(program, terminal)| AppChoice::new(program, terminal))
             .collect();
     }
     found
@@ -1200,11 +1179,11 @@ mod tests {
     fn first_item_follows_the_type() {
         let caps = Caps { tar: true, terminal: Some("kitty".into()), nvim: true, imv: false };
         let first = |name: &str, is_dir, picking| {
-            labels(&file_rows(&Path::new("/x").join(name), is_dir, false, picking, None, &caps))[0].to_string()
+            labels(&file_rows(&Path::new("/x").join(name), is_dir, false, picking, &"Open in nvim".into(), None, &caps))[0]
+                .to_string()
         };
         assert_eq!(first("flake.nix", false, false), "Open in nvim");
-        assert_eq!(first("palette.png", false, false), "Open"); // no imv
-        assert_eq!(first("film.mkv", false, false), "Open");
+        assert_eq!(first("a.tar.gz", false, false), "Extract here");
         assert_eq!(first("docs", true, false), "Open");
         assert_eq!(first("flake.nix", false, true), "Choose");
         assert!(runs("\"/usr/bin/nvim\" %F", "nvim"));

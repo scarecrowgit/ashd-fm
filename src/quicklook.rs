@@ -11,24 +11,22 @@
 //! overlap and all of them act on the same rectangle.
 
 use std::{
-    path::{Path, PathBuf},
-    process::{Command, Stdio},
-    sync::{Arc, OnceLock},
+    path::Path,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
 use gpui::{
     AnyElement, Bounds, ClickEvent, Context, Div, FontWeight, MouseButton, MouseDownEvent, ObjectFit, Pixels,
-    ScrollHandle, ScrollStrategy, SharedString, Size, Task, UniformListScrollHandle, Window, canvas, div, fill, img, linear_color_stop,
-    linear_gradient, point, prelude::*, px, relative, size, uniform_list,
+    ScrollHandle, ScrollStrategy, SharedString, Size, Task, UniformListScrollHandle, Window, canvas, div, fill, img, point, prelude::*, px, relative, size, uniform_list,
 };
 
 use crate::{
     actions::{ToggleFullscreen, ToggleQuickLook},
     app::{FmApp, LoadState},
-    fs_model::{self, Entry, FileType},
+    fs_model::{self, Entry},
     icons::{Icon, icon},
-    ops,
+    overlays::opener,
     preview::{code_font, code_rows, extract_here, facts, heading, item_row, styled_line},
     preview_content::{MdBlock, PreviewBody, PreviewData, can_extract, count},
     theme::{self, Theme, theme},
@@ -79,9 +77,7 @@ pub struct QuickLookState {
 }
 
 impl QuickLookState {
-    pub fn new(_window: &mut Window, cx: &mut Context<FmApp>) -> Self {
-        // Off the main thread: it walks `PATH`.
-        cx.background_spawn(async { TOOLS.get_or_init(Tools::find); }).detach();
+    pub fn new(_window: &mut Window, _cx: &mut Context<FmApp>) -> Self {
         let now = Instant::now();
         QuickLookState {
             open: false,
@@ -195,26 +191,18 @@ pub fn open_primary(app: &mut FmApp, cx: &mut Context<FmApp>) -> bool {
         return false;
     }
     let entry = app.cursor_entry().cloned();
-    let kind = entry.as_ref().map(|e| primary_kind(e, app.preview.data.as_deref()));
     close(app, cx);
-    if let (Some(entry), Some(kind)) = (entry, kind) {
-        run_primary(app, entry, kind, cx);
+    if let Some(entry) = entry {
+        run_primary(app, entry, cx);
     }
     true
 }
 
 /// Do what the primary button says for `entry` (Quick Look's, or the details pane's).
-pub fn run_primary(app: &mut FmApp, entry: Entry, kind: Primary, cx: &mut Context<FmApp>) {
-    match kind {
-        Primary::Folder => app.navigate(entry.path, cx),
-        Primary::Editor => spawn_or_open(editor_commands(&entry.path), entry.path, cx),
-        Primary::Image => {
-            let mut imv = Command::new("imv");
-            imv.arg(&entry.path);
-            spawn_or_open(vec![imv], entry.path, cx)
-        }
+pub fn run_primary(app: &mut FmApp, entry: Entry, cx: &mut Context<FmApp>) {
+    match primary_kind(app, &entry) {
         Primary::Archive => extract_here(app, entry.path, cx),
-        Primary::Other => ops::open_external(&entry.path, cx),
+        _ => app.open_entry(&entry, cx),
     }
 }
 
@@ -237,123 +225,36 @@ pub fn on_cursor_changed(app: &mut FmApp, cx: &mut Context<FmApp>) {
 
 // ── primary action ───────────────────────────────────────────────────────────
 
-/// The programs a button may name, looked up once.
-struct Tools {
-    nvim: bool,
-    imv: bool,
-}
-
-static TOOLS: OnceLock<Tools> = OnceLock::new();
-
-impl Tools {
-    fn find() -> Self {
-        Tools { nvim: in_path("nvim"), imv: in_path("imv") }
-    }
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Primary {
     Folder,
-    Editor,
-    Image,
+    /// Hand the file to the application that asked for one.
+    Choose,
     Archive,
-    Other,
+    File,
 }
 
-impl Primary {
-    /// Names the program only when it is there; without it the file opens in the default one.
-    pub fn label(self) -> &'static str {
-        let has = |tool: fn(&Tools) -> bool| TOOLS.get().is_none_or(tool);
-        match self {
-            Primary::Editor if has(|t| t.nvim) => "Open in nvim",
-            Primary::Image if has(|t| t.imv) => "Open in imv",
-            Primary::Archive => "Extract here",
-            _ => "Open",
-        }
-    }
-}
-
-/// What the primary button does for `entry`; the loaded preview (if it is this entry's)
-/// refines the guess made from the file name.
-pub fn primary_kind(entry: &Entry, data: Option<&PreviewData>) -> Primary {
+/// What the primary button does for `entry`, here and in the details pane.
+pub fn primary_kind(app: &FmApp, entry: &Entry) -> Primary {
     if entry.is_dir {
-        return Primary::Folder;
-    }
-    let by_type = match entry.file_type {
-        FileType::Folder => Primary::Folder,
-        FileType::Text | FileType::Code | FileType::Markdown => Primary::Editor,
-        FileType::Image => Primary::Image,
-        FileType::Archive if can_extract(&entry.path) => Primary::Archive,
-        _ => Primary::Other,
-    };
-    match data.filter(|d| d.entry.path == entry.path).map(|d| &d.body) {
-        Some(PreviewBody::Text { .. } | PreviewBody::Markdown { .. }) => Primary::Editor,
-        Some(PreviewBody::Image { .. }) => Primary::Image,
-        Some(PreviewBody::Archive { .. }) => Primary::Archive,
-        // Not text after all. An archive we cannot list can still be unpacked (7z, rar).
-        Some(PreviewBody::Other { .. }) if by_type == Primary::Editor => Primary::Other,
-        _ => by_type,
+        Primary::Folder
+    } else if app.picker.is_some() {
+        Primary::Choose
+    } else if can_extract(&entry.path) {
+        Primary::Archive
+    } else {
+        Primary::File
     }
 }
 
-/// `$TERMINAL -e nvim <path>`, then the usual suspects.
-fn editor_commands(path: &Path) -> Vec<Command> {
-    let mut terminals: Vec<Vec<String>> = Vec::new();
-    if let Ok(term) = std::env::var("TERMINAL") {
-        let words: Vec<String> = term.split_whitespace().map(str::to_owned).collect();
-        if !words.is_empty() {
-            terminals.push(words);
-        }
+/// The words on the primary button: the same as the first item of the file's menu.
+pub fn primary_label(app: &FmApp, entry: &Entry) -> SharedString {
+    match primary_kind(app, entry) {
+        Primary::Folder => "Open".into(),
+        Primary::Choose => "Choose".into(),
+        Primary::Archive => "Extract here".into(),
+        Primary::File => opener::label(app, &entry.path),
     }
-    terminals.extend(["foot", "kitty", "alacritty", "wezterm"].map(|t| vec![t.to_owned()]));
-    terminals
-        .into_iter()
-        .map(|words| {
-            let mut cmd = Command::new(&words[0]);
-            cmd.args(&words[1..]);
-            if words[0].rsplit('/').next() == Some("wezterm") {
-                cmd.args(["start", "--"]);
-            } else {
-                cmd.arg("-e");
-            }
-            cmd.arg("nvim").arg(path);
-            cmd
-        })
-        .collect()
-}
-
-fn in_path(program: &str) -> bool {
-    std::env::var_os("PATH").is_some_and(|paths| std::env::split_paths(&paths).any(|dir| dir.join(program).is_file()))
-}
-
-/// Start the first command that can be spawned (detached, null stdio) off the main thread;
-/// if none can, open the file with the default application.
-fn spawn_or_open(commands: Vec<Command>, path: PathBuf, cx: &mut Context<FmApp>) {
-    let task = cx.background_spawn(async move {
-        // Every editor command runs nvim inside a terminal: without nvim that terminal
-        // would just flash, so go straight to the fallback.
-        let needs_nvim = commands.iter().any(|c| c.get_args().any(|a| a == "nvim"));
-        if needs_nvim && !in_path("nvim") {
-            return false;
-        }
-        for mut cmd in commands {
-            cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-            if let Ok(mut child) = cmd.spawn() {
-                // Reap it when it exits so it does not linger as a zombie.
-                std::thread::spawn(move || {
-                    let _ = child.wait();
-                });
-                return true;
-            }
-        }
-        false
-    });
-    cx.spawn(async move |this, cx| {
-        if !task.await {
-            this.update(cx, |_, cx| ops::open_external(&path, cx)).ok();
-        }
-    })
-    .detach();
 }
 
 // ── render ───────────────────────────────────────────────────────────────────
@@ -425,7 +326,7 @@ pub fn render(app: &mut FmApp, window: &mut Window, cx: &mut Context<FmApp>) -> 
         }
         (None, None) => (Icon::Folder, app.tab().title().into(), SharedString::default()),
     };
-    let kind = cursor.as_ref().map(|e| primary_kind(e, app.preview.data.as_deref()));
+    let action = cursor.as_ref().map(|e| primary_label(app, e));
     let header = div()
         .h(px(HEADER_H))
         .flex_none()
@@ -439,8 +340,8 @@ pub fn render(app: &mut FmApp, window: &mut Window, cx: &mut Context<FmApp>) -> 
         .child(icon(ic, 20.).text_color(t.fg_muted))
         .child(heading(name, &t))
         .child(ui::small(meta, cx).flex_1().min_w_0().truncate())
-        .children(kind.map(|kind| {
-            ui::button_small("ql-primary", kind.label(), ButtonKind::Secondary, cx).on_click(cx.listener(
+        .children(action.map(|action| {
+            ui::button_small("ql-primary", action, ButtonKind::Secondary, cx).on_click(cx.listener(
                 |this, _: &ClickEvent, _, cx| {
                     open_primary(this, cx);
                 },
@@ -518,19 +419,15 @@ pub fn render(app: &mut FmApp, window: &mut Window, cx: &mut Context<FmApp>) -> 
         .occlude()
         .opacity(opacity)
         .child(
-            div()
+            ui::card_frame(t.radius_panel, cx)
                 .size_full()
                 .flex()
                 .flex_col()
-                .bg(t.surface)
-                .border_1()
-                .border_color(t.frame)
-                .rounded(t.radius_panel)
                 .child(header)
                 .child(body)
-                .child(footer),
-        )
-        .child(lit_rim(f32::from(t.radius_panel), &t));
+                .child(footer)
+                .child(ui::lit_border(t.radius_panel, cx)),
+        );
 
     let scrim = t.scrim();
     Some(
@@ -544,55 +441,6 @@ pub fn render(app: &mut FmApp, window: &mut Window, cx: &mut Context<FmApp>) -> 
             .child(panel)
             .into_any_element(),
     )
-}
-
-/// The lit top edge of a card. GPUI paints the border of a box after its children, so this goes
-/// over the card, not into it: `wrapper.relative().child(card).child(lit_rim(..))`
-/// where the card fills the wrapper and has `border_1()` and corners of `radius` px.
-fn lit_rim(radius: f32, t: &Theme) -> Div {
-    /// Height over which it fades out.
-    const FALL: f32 = 90.;
-    let light = t.fg_strong;
-    // Full light on the edge itself, about half right under it, nothing at the end of the fall.
-    let at = |y: f32| match y {
-        y if y < 1. => light,
-        y if y < 2. => ui::alpha(light, 0.77),
-        y => ui::alpha(light, 0.55 * (1. - (y - 2.) / (FALL - 2.)).max(0.)),
-    };
-    // A border has one colour: one slice of the rounded frame per pixel of height.
-    let slice = |y: usize| {
-        let y = y as f32;
-        div().absolute().left_0().right_0().top(px(y)).h(px(1.)).overflow_hidden().child(
-            div()
-                .absolute()
-                .left_0()
-                .right_0()
-                .top(px(-y))
-                // GPUI limits corners to half the height.
-                .h(px(2. * radius + 2.))
-                .border_t_1()
-                .border_l_1()
-                .border_r_1()
-                .border_color(at(y))
-                .rounded_t(px(radius)),
-        )
-    };
-    let side = || {
-        div().absolute().top(px(radius)).h(px(FALL - radius)).w(px(1.)).bg(linear_gradient(
-            180.,
-            linear_color_stop(at(radius), 0.),
-            linear_color_stop(at(FALL), 1.),
-        ))
-    };
-    div()
-        .absolute()
-        .top_0()
-        .left_0()
-        .right_0()
-        .h(px(FALL))
-        .children((0..radius.ceil() as usize).map(slice))
-        .child(side().left_0())
-        .child(side().right_0())
 }
 
 // ── bodies ───────────────────────────────────────────────────────────────────

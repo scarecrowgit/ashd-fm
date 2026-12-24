@@ -222,16 +222,26 @@ pub fn kind_name(entry: &Entry) -> String {
     }
 }
 
+/// [`kind_name`], corrected by what was found in the file (`body` is about `entry`).
+pub fn kind_in(entry: &Entry, body: Option<&PreviewBody>) -> String {
+    match body {
+        Some(PreviewBody::Image { format, .. }) if !format.is_empty() => format.to_string(),
+        // An unknown extension that turned out to be readable.
+        Some(PreviewBody::Text { .. }) if entry.file_type == FileType::Binary => "Text".into(),
+        Some(PreviewBody::Other { meta }) => {
+            meta.iter().find(|(k, _)| k.as_ref() == "Kind").map_or_else(|| kind_name(entry), |(_, v)| v.to_string())
+        }
+        _ => kind_name(entry),
+    }
+}
+
 /// One line about a file: `Nix source, 6.8K, changed 13:02`, `Folder, 6 items, changed 14:20`,
 /// `PNG, 1280×720, 88K, changed 9 Nov`. Without a `body` (not loaded yet) it says what the
 /// directory listing knows.
 pub fn sentence(entry: &Entry, body: Option<&PreviewBody>) -> String {
-    let mut parts = vec![kind_name(entry)];
+    let mut parts = vec![kind_in(entry, body)];
     match body {
-        Some(PreviewBody::Image { width, height, format, .. }) => {
-            if !format.is_empty() {
-                parts[0] = format.to_string();
-            }
+        Some(PreviewBody::Image { width, height, .. }) => {
             if *width > 0 && *height > 0 {
                 parts.push(format!("{width}×{height}"));
             }
@@ -239,13 +249,8 @@ pub fn sentence(entry: &Entry, body: Option<&PreviewBody>) -> String {
         Some(PreviewBody::Archive { files, partial, .. }) => {
             parts.push(format!("{}{}", if *partial { "more than " } else { "" }, count(*files, "file")));
         }
-        // An unknown extension that turned out to be readable.
-        Some(PreviewBody::Text { .. }) if entry.file_type == FileType::Binary => parts[0] = "Text".into(),
         Some(PreviewBody::Other { meta }) => {
             let fact = |key: &str| meta.iter().find(|(k, _)| k.as_ref() == key).map(|(_, v)| v.to_string());
-            if let Some(kind) = fact("Kind") {
-                parts[0] = kind;
-            }
             parts.extend(fact("Frame"));
             parts.extend(fact("Length"));
             parts.extend(fact("Pages").map(|n| if n == "1" { "1 page".into() } else { format!("{n} pages") }));

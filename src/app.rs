@@ -707,7 +707,7 @@ impl FmApp {
             // Chosen for the application that asked.
         } else {
             // overlays: the same as the first item of the file's menu
-            overlays::open_file(self, &entry.path, cx);
+            overlays::opener::open(self, &entry.path, cx);
         }
     }
 

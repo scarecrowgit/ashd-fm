@@ -202,7 +202,7 @@ pub(crate) fn name_of(path: &Path) -> String {
 
 /// `1 file`, `3 files`.
 pub(crate) fn plural(n: u64, noun: &str) -> String {
-    if n == 1 { format!("1 {noun}") } else { format!("{n} {noun}s") }
+    if n == 1 { format!("1 {noun}") } else { format!("{} {noun}s", fs_model::format_count(n as usize)) }
 }
 
 /// A single name, or `N items`.

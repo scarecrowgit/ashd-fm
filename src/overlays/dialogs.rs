@@ -18,9 +18,10 @@ use super::{
 };
 use crate::{
     app::FmApp,
-    fs_model::{self, FileType, display_path, format_count, format_mtime, format_perms, format_size},
+    fs_model::{self, Entry, FileType, display_path, format_count, format_mtime, format_perms, format_size},
     icons::icon,
     ops::{self, ConflictInfo, FileInfo, Job, Resolution, TransferKind},
+    preview_content::{kind_in, kind_name},
     text_input::{TextInput, TextInputEvent},
     theme::{self, theme},
     ui::{ButtonKind, button, button_small, field, label, link, small, title},
@@ -411,46 +412,6 @@ fn lookup_id(file: &str, id: u32) -> Option<String> {
     })
 }
 
-/// `Nix source`, `PNG picture`, `Archive`: what a file is, in words.
-fn kind_words(name: &str, is_dir: bool) -> String {
-    let ext = name.rsplit_once('.').filter(|(stem, _)| !stem.is_empty()).map(|(_, e)| e.to_lowercase()).unwrap_or_default();
-    let source = |language: &str| format!("{language} source");
-    match FileType::from_name(name, is_dir) {
-        FileType::Folder => "Folder".into(),
-        FileType::Markdown => "Markdown".into(),
-        FileType::Text => "Text".into(),
-        FileType::Archive => "Archive".into(),
-        FileType::Pdf => "PDF document".into(),
-        FileType::Image => format!("{} picture", ext.to_uppercase()),
-        FileType::Audio => format!("{} sound", ext.to_uppercase()),
-        FileType::Video => format!("{} video", ext.to_uppercase()),
-        FileType::Binary => "File".into(),
-        FileType::Code => match ext.as_str() {
-            "nix" => source("Nix"),
-            "rs" => source("Rust"),
-            "py" => source("Python"),
-            "js" | "jsx" => source("JavaScript"),
-            "ts" | "tsx" => source("TypeScript"),
-            "c" | "h" => source("C"),
-            "cpp" | "hpp" => source("C++"),
-            "go" => source("Go"),
-            "java" => source("Java"),
-            "kt" => source("Kotlin"),
-            "lua" => source("Lua"),
-            "rb" => source("Ruby"),
-            "swift" => source("Swift"),
-            "zig" => source("Zig"),
-            "hs" => source("Haskell"),
-            "sh" | "bash" | "zsh" | "fish" => "Shell script".into(),
-            "lock" => "Lock file".into(),
-            "html" | "css" | "scss" | "xml" | "json" | "yaml" | "yml" | "toml" | "sql" | "kdl" => {
-                if ext == "yml" { "YAML".into() } else { ext.to_uppercase() }
-            }
-            _ => "Source code".into(),
-        },
-    }
-}
-
 /// `6.8K, 6 961 bytes`; the bytes alone when there are few.
 fn size_words(bytes: u64) -> String {
     let exact = match bytes {
@@ -469,18 +430,18 @@ fn changed_words(at: Option<std::time::SystemTime>) -> String {
     at.format(if same_year { "%a %-d %b, %H:%M" } else { "%a %-d %b %Y, %H:%M" }).to_string()
 }
 
-/// Everything the sheet shows (blocking: folder sizes are summed recursively).
-fn read_properties(path: &Path) -> Vec<(&'static str, SharedString)> {
+/// Everything the sheet shows (blocking: folder sizes are summed recursively). `kind`: what the
+/// details pane calls the file, when it is known.
+fn read_properties(path: &Path, kind: Option<SharedString>) -> Vec<(&'static str, SharedString)> {
     let folder = path.parent().map(display_path).unwrap_or_default();
     let Ok(meta) = fs::symlink_metadata(path) else {
         return vec![("Kind", "No longer there".into()), ("Folder", folder.into())];
     };
-    let name = ops::name_of(path);
     let is_dir = meta.is_dir();
     let kind = if meta.file_type().is_symlink() {
-        fs::read_link(path).map_or("Link".to_string(), |target| format!("Link to {}", target.display()))
+        fs::read_link(path).map_or("Link".into(), |target| format!("Link to {}", target.display()).into())
     } else {
-        kind_words(&name, is_dir)
+        kind.unwrap_or_else(|| Entry::from_path(path).map_or("File".into(), |entry| kind_name(&entry).into()))
     };
     let size = if is_dir {
         let (bytes, files) = ops::tree_size(path, None);
@@ -495,7 +456,7 @@ fn read_properties(path: &Path) -> Vec<(&'static str, SharedString)> {
         lookup_id("/etc/group", meta.gid()).unwrap_or_else(|| meta.gid().to_string())
     );
     vec![
-        ("Kind", kind.into()),
+        ("Kind", kind),
         ("Size", size.into()),
         ("Folder", folder.into()),
         ("Changed", changed_words(meta.modified().ok()).into()),
@@ -507,9 +468,15 @@ fn read_properties(path: &Path) -> Vec<(&'static str, SharedString)> {
 pub(super) fn open_properties(app: &mut FmApp, path: PathBuf, window: &mut Window, cx: &mut Context<FmApp>) {
     // What the listing already knows is shown at once; the rest arrives from the background.
     let known = app.tab().entries.iter().find(|e| e.path == path);
+    let shown = app.preview.data.as_ref().filter(|data| data.entry.path == path);
+    let kind: Option<SharedString> = match (shown, known) {
+        (Some(data), _) => Some(kind_in(&data.entry, Some(&data.body)).into()),
+        (None, Some(entry)) => Some(kind_name(entry).into()),
+        (None, None) => None,
+    };
     let wait = || SharedString::from("…");
     let rows = vec![
-        ("Kind", known.map_or_else(wait, |e| kind_words(&e.name, e.is_dir).into())),
+        ("Kind", kind.clone().unwrap_or_else(wait)),
         ("Size", wait()),
         ("Folder", path.parent().map(display_path).unwrap_or_default().into()),
         ("Changed", known.map_or_else(wait, |e| changed_words(e.modified).into())),
@@ -523,7 +490,7 @@ pub(super) fn open_properties(app: &mut FmApp, path: PathBuf, window: &mut Windo
 
     let task = cx.background_spawn({
         let path = path.clone();
-        async move { read_properties(&path) }
+        async move { read_properties(&path, kind) }
     });
     cx.spawn(async move |this, cx| {
         let rows = task.await;
@@ -636,10 +603,6 @@ mod tests {
 
     #[test]
     fn words_for_files() {
-        assert_eq!(kind_words("flake.nix", false), "Nix source");
-        assert_eq!(kind_words("palette.png", false), "PNG picture");
-        assert_eq!(kind_words("config.yml", false), "YAML");
-        assert_eq!(kind_words("docs", true), "Folder");
         assert_eq!(size_words(6_961), "6.8K, 6 961 bytes");
         assert_eq!(size_words(912), "912 bytes");
         assert_eq!(size_words(1), "1 byte");

@@ -44,6 +44,9 @@ const COL_GIT: f32 = 16.;
 const COL_SIZE: f32 = 64.;
 const COL_CHANGED: f32 = 76.;
 const COL_GAP: f32 = 12.;
+/// In a list narrower than this the names need the room of the Changed column (the details
+/// pane beside it says when the file under the cursor changed).
+const CHANGED_MIN_W: f32 = 400.;
 /// header: with a folder after it, a name stays whole up to this share of its column.
 const NAME_MAX: f32 = 0.8;
 const SELECTION_BAR_H: f32 = 44.;
@@ -393,6 +396,12 @@ fn sort_label(app: &FmApp, text: &'static str, key: SortKey, cx: &mut Context<Fm
         }))
 }
 
+/// The width is last frame's; 0 before the first one.
+fn shows_changed(app: &FmApp) -> bool {
+    let width = app.files.width.get();
+    width == 0. || width >= CHANGED_MIN_W
+}
+
 /// Column names, on the same columns as the rows.
 fn list_header(app: &FmApp, cx: &mut Context<FmApp>) -> Div {
     let right = |width: f32| div().w(px(width)).flex_none().flex().justify_end();
@@ -407,7 +416,9 @@ fn list_header(app: &FmApp, cx: &mut Context<FmApp>) -> Div {
         .child(div().w(px(COL_ICON)).flex_none())
         .child(div().flex_1().min_w_0().flex().child(sort_label(app, "name", SortKey::Name, cx)))
         .child(right(COL_SIZE).child(sort_label(app, "size", SortKey::Size, cx)))
-        .child(right(COL_CHANGED).child(sort_label(app, "changed", SortKey::Modified, cx)))
+        .when(shows_changed(app), |d| {
+            d.child(right(COL_CHANGED).child(sort_label(app, "changed", SortKey::Modified, cx)))
+        })
 }
 
 /// header: the folder a result is in, from the folder that was searched (`docs/drafts`).
@@ -530,14 +541,16 @@ fn list_row(app: &FmApp, row: usize, entry: &Entry, f: &Frame, cx: &mut Context<
                 .justify_end()
                 .child(ui::num(entry.list_size(), cx).flex_none().whitespace_nowrap()),
         )
-        .child(
-            div()
-                .w(px(COL_CHANGED))
-                .flex_none()
-                .flex()
-                .justify_end()
-                .child(ui::small(changed, cx).flex_none().whitespace_nowrap()),
-        )
+        .when(shows_changed(app), |d| {
+            d.child(
+                div()
+                    .w(px(COL_CHANGED))
+                    .flex_none()
+                    .flex()
+                    .justify_end()
+                    .child(ui::small(changed, cx).flex_none().whitespace_nowrap()),
+            )
+        })
         .when(ticked, |d| d.child(ui::tick(cx)))
         .when(look.renaming, |d| d.children(rename::row_note(app, PAD_L + COL_ICON + COL_GAP, cx)))
         .when(look.drop_target, |d| d.child(dnd::outline(t, f.drop_generation, 0.)));

@@ -88,6 +88,7 @@ pub fn on_cursor_changed(app: &mut FmApp, cx: &mut Context<FmApp>) {
     };
     // Also when the file itself is the same: a commit does not touch it.
     load_note(&entry, generation, cx);
+    look_up_program(app, &entry, cx);
     let shown = app.preview.data.as_ref();
     if shown.is_some_and(|d| {
         d.entry.path == entry.path
@@ -119,12 +120,23 @@ pub fn on_cursor_changed(app: &mut FmApp, cx: &mut Context<FmApp>) {
             if this.preview.generation == generation {
                 this.preview.data = Some(Arc::new(data));
                 this.preview.loading = false;
+                // What is in the file may say more about it than its name.
+                if let Some(entry) = this.cursor_entry().cloned() {
+                    look_up_program(this, &entry, cx);
+                }
                 cx.notify();
             }
         })
         .ok();
     })
     .detach();
+}
+
+/// The program the button at the bottom names.
+fn look_up_program(app: &mut FmApp, entry: &Entry, cx: &mut Context<FmApp>) {
+    if !entry.is_dir {
+        overlays::opener::look_up(app, &entry.path, cx);
+    }
 }
 
 fn load_note(entry: &Entry, generation: u64, cx: &mut Context<FmApp>) {
@@ -238,7 +250,7 @@ pub fn render(app: &mut FmApp, pane_width: f32, cx: &mut Context<FmApp>) -> AnyE
         .flex()
         .flex_col()
         .overflow_hidden()
-        .child(content(&data, key, pane_width - 1. - 2. * PAD, &t, cx))
+        .child(content(&data, key, pane_width - 1. - 2. * PAD, app.picker.is_some(), &t, cx))
         .children(note.map(|text| {
             small(text, cx).flex_none().text_color(t.fg_muted).mt(px(16.)).pt(px(12.)).border_t_1().border_color(t.line)
         }))
@@ -290,14 +302,14 @@ pub fn heading(text: SharedString, t: &Theme) -> Div {
 
 fn actions(app: &FmApp, data: &PreviewData, cx: &mut Context<FmApp>) -> Div {
     let entry = data.entry.clone();
-    let kind = quicklook::primary_kind(&entry, Some(data));
+    let action = quicklook::primary_label(app, &entry);
     let busy = app.preview.extracting.as_deref() == Some(entry.path.as_path());
-    let primary = button_small("preview-open", if busy { "Extracting…" } else { kind.label() }, ButtonKind::Secondary, cx);
+    let primary = button_small("preview-open", if busy { "Extracting".into() } else { action }, ButtonKind::Secondary, cx);
     let primary = if busy {
         primary.opacity(0.6).cursor_default()
     } else {
         let entry = entry.clone();
-        primary.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| quicklook::run_primary(this, entry.clone(), kind, cx)))
+        primary.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| quicklook::run_primary(this, entry.clone(), cx)))
     };
     div()
         .flex_none()
@@ -323,7 +335,14 @@ fn actions(app: &FmApp, data: &PreviewData, cx: &mut Context<FmApp>) -> Div {
 
 // ── bodies ───────────────────────────────────────────────────────────────────
 
-fn content(data: &Arc<PreviewData>, key: u64, width: f32, t: &Theme, cx: &Context<FmApp>) -> AnyElement {
+fn content(
+    data: &Arc<PreviewData>,
+    key: u64,
+    width: f32,
+    picking: bool,
+    t: &Theme,
+    cx: &mut Context<FmApp>,
+) -> AnyElement {
     let ruled = |pad: f32| div().w_full().min_h_0().flex().flex_col().border_t_1().border_color(t.line).pt(px(pad));
     let say = |text: SharedString| ruled(14.).flex_none().child(small(text, cx).text_color(t.fg_muted)).into_any_element();
     match &data.body {
@@ -338,7 +357,9 @@ fn content(data: &Arc<PreviewData>, key: u64, width: f32, t: &Theme, cx: &Contex
                     _ => None,
                 })
             };
-            ruled(8.).child(rows).children(space_link(cx)).into_any_element()
+            let link = (!picking).then(|| crate::space::link(data.entry.path.clone(), cx).flex_none().mt(px(12.)));
+            // As wide as its words, not as the pane.
+            ruled(8.).child(rows).child(div().flex_none().flex().children(link)).into_any_element()
         }
         PreviewBody::Archive { entries, .. } if entries.is_empty() => say("Nothing in it.".into()),
         PreviewBody::Archive { entries, .. } => {
@@ -349,7 +370,7 @@ fn content(data: &Arc<PreviewData>, key: u64, width: f32, t: &Theme, cx: &Contex
                 let indent = ROW_INDENT * item.depth as f32;
                 Some(item_row(ROW_H, indent, item.file_type().icon(), item.name.clone(), item.size_label(), &t))
             });
-            ruled(8.).child(rows).children(space_link(cx)).into_any_element()
+            ruled(8.).child(rows).into_any_element()
         }
         PreviewBody::Image { path, width: w, height: h, .. } => image(path, *w, *h, data.entry.size, width, t),
         PreviewBody::Other { meta } => ruled(8.).flex_none().child(facts(meta, 80., t, cx)).into_any_element(),
@@ -359,12 +380,6 @@ fn content(data: &Arc<PreviewData>, key: u64, width: f32, t: &Theme, cx: &Contex
 
 const ROW_INDENT: f32 = 22.;
 
-/// SEAM for the space view (`src/space.rs`): the link "Where did the space go?" goes here, under
-/// the rows of a folder or an archive. Return a `ui::link(..).mt(px(12.)).flex_none()` whose
-/// `on_click(_cx.listener(..))` opens the view.
-fn space_link(_cx: &Context<FmApp>) -> Option<AnyElement> {
-    None
-}
 
 /// What lies at the top of an archive. When that is one folder, also what is in it.
 fn top_of(entries: &[ArchiveEntry]) -> Vec<ArchiveEntry> {
