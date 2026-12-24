@@ -19,8 +19,8 @@ use std::{
 
 use gpui::{
     AnyElement, Bounds, ClickEvent, Context, Div, FontWeight, MouseButton, MouseDownEvent, ObjectFit, Pixels,
-    ScrollHandle, ScrollStrategy, SharedString, Size, Task, UniformListScrollHandle, Window, canvas, div, fill, img,
-    point, prelude::*, px, relative, size, uniform_list,
+    ScrollHandle, ScrollStrategy, SharedString, Size, Task, UniformListScrollHandle, Window, canvas, div, fill, img, linear_color_stop,
+    linear_gradient, point, prelude::*, px, relative, size, uniform_list,
 };
 
 use crate::{
@@ -530,7 +530,7 @@ pub fn render(app: &mut FmApp, window: &mut Window, cx: &mut Context<FmApp>) -> 
                 .child(body)
                 .child(footer),
         )
-        .child(ui::lit_rim(f32::from(t.radius_panel), cx));
+        .child(lit_rim(f32::from(t.radius_panel), &t));
 
     let scrim = t.scrim();
     Some(
@@ -546,6 +546,55 @@ pub fn render(app: &mut FmApp, window: &mut Window, cx: &mut Context<FmApp>) -> 
     )
 }
 
+/// The lit top edge of a card. GPUI paints the border of a box after its children, so this goes
+/// over the card, not into it: `wrapper.relative().child(card).child(lit_rim(..))`
+/// where the card fills the wrapper and has `border_1()` and corners of `radius` px.
+fn lit_rim(radius: f32, t: &Theme) -> Div {
+    /// Height over which it fades out.
+    const FALL: f32 = 90.;
+    let light = t.fg_strong;
+    // Full light on the edge itself, about half right under it, nothing at the end of the fall.
+    let at = |y: f32| match y {
+        y if y < 1. => light,
+        y if y < 2. => ui::alpha(light, 0.77),
+        y => ui::alpha(light, 0.55 * (1. - (y - 2.) / (FALL - 2.)).max(0.)),
+    };
+    // A border has one colour: one slice of the rounded frame per pixel of height.
+    let slice = |y: usize| {
+        let y = y as f32;
+        div().absolute().left_0().right_0().top(px(y)).h(px(1.)).overflow_hidden().child(
+            div()
+                .absolute()
+                .left_0()
+                .right_0()
+                .top(px(-y))
+                // GPUI limits corners to half the height.
+                .h(px(2. * radius + 2.))
+                .border_t_1()
+                .border_l_1()
+                .border_r_1()
+                .border_color(at(y))
+                .rounded_t(px(radius)),
+        )
+    };
+    let side = || {
+        div().absolute().top(px(radius)).h(px(FALL - radius)).w(px(1.)).bg(linear_gradient(
+            180.,
+            linear_color_stop(at(radius), 0.),
+            linear_color_stop(at(FALL), 1.),
+        ))
+    };
+    div()
+        .absolute()
+        .top_0()
+        .left_0()
+        .right_0()
+        .h(px(FALL))
+        .children((0..radius.ceil() as usize).map(slice))
+        .child(side().left_0())
+        .child(side().right_0())
+}
+
 // ── bodies ───────────────────────────────────────────────────────────────────
 
 fn body(data: &Arc<PreviewData>, ql: &QuickLookState, body_size: Size<f32>, t: &Theme, cx: &gpui::App) -> AnyElement {
@@ -554,7 +603,7 @@ fn body(data: &Arc<PreviewData>, ql: &QuickLookState, body_size: Size<f32>, t: &
         PreviewBody::Folder { items, .. } => folder_body(data, items.len(), ql, t),
         PreviewBody::Text { .. } | PreviewBody::Markdown { .. } if data.entry.size == 0 => note("The file is empty.", t),
         PreviewBody::Text { .. } => text_body(data, ql, t),
-        PreviewBody::Markdown { blocks, .. } => markdown_body(blocks, ql, t),
+        PreviewBody::Markdown { blocks, .. } => markdown_body(blocks, body_size.width, ql, t),
         PreviewBody::Image { path, width, height, .. } => image_body(path, *width, *height, body_size, t),
         PreviewBody::Archive { summary, packed, unpacked, partial, entries, .. } => {
             let ratio = (!partial && *unpacked > 0).then(|| *packed as f32 / *unpacked as f32);
@@ -665,13 +714,17 @@ fn md_gap(prev: Option<&MdBlock>, block: &MdBlock) -> f32 {
     }
 }
 
-fn markdown_body(blocks: &[MdBlock], ql: &QuickLookState, t: &Theme) -> AnyElement {
+fn markdown_body(blocks: &[MdBlock], body_w: f32, ql: &QuickLookState, t: &Theme) -> AnyElement {
     let heading = |size: f32, line: f32| {
         div().text_size(px(size)).line_height(px(line)).font_weight(FontWeight::MEDIUM).text_color(t.fg_strong)
     };
     let prose = || div().text_size(px(16.)).line_height(relative(1.65)).text_color(t.fg_muted);
     let mono = |line: f32| div().font(code_font(t)).text_size(px(13.)).line_height(px(line));
-    let mut column = div().w_full().max_w(px(760.)).flex().flex_col().py(px(44.)).px(px(72.));
+    // Every text gets its width in px: GPUI wraps text in a shrinking box too late.
+    let pad = 72f32.min(body_w * 0.08);
+    let page = body_w.min(760.);
+    let inner = page - 2. * pad;
+    let mut column = div().w(px(page)).flex().flex_col().py(px(44.)).px(px(pad));
     let mut prev = None;
     for block in blocks {
         let el = match block {
@@ -685,12 +738,13 @@ fn markdown_body(blocks: &[MdBlock], ql: &QuickLookState, t: &Theme) -> AnyEleme
                     Some(n) => format!("{n}.").into(),
                     None => "•".into(),
                 };
+                let indent = 22. * (*depth).min(8) as f32;
                 prose()
-                    .pl(px(22. * *depth as f32))
+                    .pl(px(indent))
                     .flex()
                     .items_start()
-                    .child(div().min_w(px(22.)).pr(px(6.)).flex_none().text_color(t.fg_subtle).child(marker))
-                    .child(div().flex_1().min_w_0().child(text.clone()))
+                    .child(div().w(px(22.)).flex_none().whitespace_nowrap().text_color(t.fg_subtle).child(marker))
+                    .child(div().w(px(inner - indent - 22.)).child(text.clone()))
             }
             MdBlock::Code { lines, .. } => mono(20.)
                 .py(px(14.))
@@ -707,8 +761,8 @@ fn markdown_body(blocks: &[MdBlock], ql: &QuickLookState, t: &Theme) -> AnyEleme
             MdBlock::Quote { text } => div()
                 .flex()
                 .child(div().w(px(2.)).flex_none().bg(t.frame))
-                .child(prose().flex_1().min_w_0().pl(px(16.)).child(text.clone())),
-            MdBlock::Table { header, rows } => table(header, rows, &mono, t),
+                .child(prose().w(px(inner - 2.)).pl(px(16.)).child(text.clone())),
+            MdBlock::Table { header, rows } => table(header, rows, inner, &mono, t),
             MdBlock::Rule => div().h(px(1.)).flex_none().bg(t.line),
         };
         column = column.child(el.flex_none().mt(px(md_gap(prev, block))));
@@ -724,12 +778,21 @@ fn markdown_body(blocks: &[MdBlock], ql: &QuickLookState, t: &Theme) -> AnyEleme
 }
 
 /// Rows with a hairline above each; the first column names things and is mono.
-fn table(header: &[SharedString], rows: &[Vec<SharedString>], mono: &impl Fn(f32) -> Div, t: &Theme) -> Div {
-    let widest = header.iter().take(1).chain(rows.iter().filter_map(|r| r.first())).map(|c| c.chars().count()).max();
-    // Mono 13 is 7.8 px a character.
-    let first_w = (widest.unwrap_or(0) as f32 * 7.8 + 1.).clamp(120., 240.);
+fn table(header: &[SharedString], rows: &[Vec<SharedString>], width: f32, mono: &impl Fn(f32) -> Div, t: &Theme) -> Div {
+    const GAP: f32 = 24.;
+    let columns = header.len().max(rows.iter().map(Vec::len).max().unwrap_or(0));
+    let longest = |ix: usize| {
+        let cells = rows.iter().filter_map(|row| row.get(ix)).chain(header.get(ix));
+        cells.map(|cell| cell.chars().count()).max().unwrap_or(0) as f32
+    };
+    // Mono 13 is 7.8 px a character. The other columns share the rest by how much is in them.
+    let first = if columns > 1 { (longest(0) * 7.8 + 1.).clamp(120., 240.).min(width / 2.) } else { width };
+    let weights: Vec<f32> = (1..columns).map(|ix| longest(ix).clamp(8., 60.)).collect();
+    let rest = (width - first - GAP * weights.len() as f32).max(0.);
+    let total: f32 = weights.iter().sum();
+    let width_of = |ix: usize| if ix == 0 { first } else { rest * weights[ix - 1] / total };
     let row = |cells: &[SharedString], head: bool| {
-        div().flex().items_center().gap(px(24.)).children(cells.iter().enumerate().map(|(ix, cell)| {
+        div().flex().items_center().gap(px(GAP)).children(cells.iter().enumerate().map(|(ix, cell)| {
             let el = if head {
                 div().text_size(px(theme::TEXT_SMALL)).line_height(px(19.)).text_color(t.fg_subtle)
             } else if ix == 0 {
@@ -737,8 +800,7 @@ fn table(header: &[SharedString], rows: &[Vec<SharedString>], mono: &impl Fn(f32
             } else {
                 div().text_color(t.fg_muted)
             };
-            let el = if ix == 0 { el.w(px(first_w)).flex_none() } else { el.flex_1().min_w_0() };
-            el.child(cell.clone())
+            el.w(px(width_of(ix))).flex_none().child(cell.clone())
         }))
     };
     let named = header.iter().any(|cell| !cell.is_empty());

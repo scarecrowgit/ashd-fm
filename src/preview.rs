@@ -31,7 +31,7 @@ use crate::{
     fs_model::{Entry, FileType, format_size},
     git::{self, Commit, GitStatus},
     icons::{Icon, icon},
-    overlays::{self, MenuTarget},
+    overlays::{self, MenuTarget, Toast},
     preview_content::{self, ArchiveEntry, FolderGit, Line, PreviewBody, PreviewData, Syn, count},
     quicklook,
     theme::{self, Theme, theme},
@@ -171,8 +171,18 @@ pub fn extract_here(app: &mut FmApp, archive: PathBuf, cx: &mut Context<FmApp>) 
             this.preview.extracting = None;
             match result {
                 Ok(path) => {
-                    if this.in_tag_view() || this.cwd() == dest.as_path() {
+                    if this.cwd() == dest.as_path() {
                         this.reload_and_focus(path, false, cx);
+                    } else {
+                        // Not on screen (search results, a tag view, another folder by now).
+                        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                        let toast = Toast {
+                            text: format!("Extracted to {name}").into(),
+                            error: false,
+                            open: Some((dest, Some(path))),
+                            undo: None,
+                        };
+                        overlays::show_toast(this, toast, cx);
                     }
                 }
                 Err(message) => overlays::toast_error(this, format!("Nothing was extracted: {message}"), cx),

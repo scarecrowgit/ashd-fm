@@ -284,54 +284,6 @@ pub fn lit_edge(radius: f32, cx: &App) -> Div {
         .child(side().right_0())
 }
 
-// pane: the lit edge as a layer over the card. GPUI paints the border of a box after its
-// children, so a child (`lit_edge`) stays under it.
-/// The lit top edge of a card, to put over it: `wrapper.relative().child(card).child(lit_rim(..))`
-/// where the card fills the wrapper and has `border_1()` and corners of `radius` px.
-pub fn lit_rim(radius: f32, cx: &App) -> Div {
-    let light = theme(cx).fg_strong;
-    // Full light on the edge itself, about half right under it, nothing at the end of the fall.
-    let at = |y: f32| match y {
-        y if y < 1. => light,
-        y if y < 2. => alpha(light, 0.77),
-        y => alpha(light, 0.55 * (1. - (y - 2.) / (EDGE_FALL - 2.)).max(0.)),
-    };
-    // A border has one colour: one slice of the rounded frame per pixel of height.
-    let slice = |y: usize| {
-        let y = y as f32;
-        div().absolute().left_0().right_0().top(px(y)).h(px(1.)).overflow_hidden().child(
-            div()
-                .absolute()
-                .left_0()
-                .right_0()
-                .top(px(-y))
-                // GPUI limits corners to half the height.
-                .h(px(2. * radius + 2.))
-                .border_t_1()
-                .border_l_1()
-                .border_r_1()
-                .border_color(at(y))
-                .rounded_t(px(radius)),
-        )
-    };
-    let side = || {
-        div().absolute().top(px(radius)).h(px(EDGE_FALL - radius)).w(px(1.)).bg(linear_gradient(
-            180.,
-            linear_color_stop(at(radius), 0.),
-            linear_color_stop(at(EDGE_FALL), 1.),
-        ))
-    };
-    div()
-        .absolute()
-        .top_0()
-        .left_0()
-        .right_0()
-        .h(px(EDGE_FALL))
-        .children((0..radius.ceil() as usize).map(slice))
-        .child(side().left_0())
-        .child(side().right_0())
-}
-
 /// A small floating box with one line of text: tooltips, the drag chip.
 pub fn tip(cx: &App) -> Div {
     let t = theme(cx);

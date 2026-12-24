@@ -328,9 +328,10 @@ fn row(k: &str, v: impl Into<SharedString>) -> (SharedString, SharedString) {
 
 /// Facts every file has: kind, size, changed, access.
 fn base_meta(entry: &Entry) -> Vec<(SharedString, SharedString)> {
+    let bytes = format!("{} bytes", fs_model::format_count(entry.size as usize));
     vec![
         row("Kind", kind_name(entry)),
-        row("Size", format!("{}, {} bytes", fs_model::format_size(entry.size), fs_model::format_count(entry.size as usize))),
+        row("Size", if entry.size < 1024 { bytes } else { format!("{}, {bytes}", fs_model::format_size(entry.size)) }),
         row("Changed", fs_model::format_mtime(entry.modified)),
         row("Access", fs_model::format_perms(entry.mode)),
     ]
@@ -1350,6 +1351,7 @@ fn markdown_source_line(line: &str, st: &mut TokState, out: &mut Out) {
 pub fn markdown_blocks(text: &str) -> Vec<MdBlock> {
     use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 
+    type Cells = Vec<SharedString>;
     struct Builder {
         blocks: Vec<MdBlock>,
         buf: String,
@@ -1358,7 +1360,7 @@ pub fn markdown_blocks(text: &str) -> Vec<MdBlock> {
         quote: usize,
         code: Option<(String, String)>,
         /// (header, rows, the row being read)
-        table: Option<(Vec<SharedString>, Vec<Vec<SharedString>>, Vec<SharedString>)>,
+        table: Option<(Cells, Vec<Cells>, Cells)>,
     }
 
     impl Builder {
@@ -1709,7 +1711,7 @@ fn list_archive(path: &Path, format: ArchiveFormat) -> Result<Listing, String> {
     let file = fs::File::open(path).map_err(|e| io_message(&e))?;
     let mut listing = Listing::default();
     if format == ArchiveFormat::Zip {
-        let mut zip = zip::ZipArchive::new(io::BufReader::new(file)).map_err(|e| format!("This zip cannot be read: {e}."))?;
+        let mut zip = zip::ZipArchive::new(io::BufReader::new(file)).map_err(|_| "This zip archive cannot be read.".to_string())?;
         let until = Instant::now() + ARCHIVE_BUDGET;
         for ix in 0..zip.len() {
             if ix >= MAX_ARCHIVE_SCAN || (ix % 512 == 0 && Instant::now() >= until) {
