@@ -24,15 +24,16 @@ pub fn tabs(app: &mut FmApp, _window: &mut Window, cx: &mut Context<FmApp>) -> O
     let active = app.active_tab;
     let strong = t.fg_strong;
     let mut strip = div()
+        .relative()
         .h(px(theme::TABS_H))
         .flex_none()
         .flex()
         .gap(px(18.))
         .pl(px(24.))
         .pr(px(20.))
-        .border_b_1()
-        .border_color(t.line)
-        .text_size(px(theme::TEXT_SMALL));
+        .text_size(px(theme::TEXT_SMALL))
+        // The hairline is a child: a border would be painted over the light on it.
+        .child(div().absolute().left_0().right_0().bottom_0().h(px(1.)).bg(t.line));
 
     for (ix, tab) in app.tabs.iter().enumerate() {
         let is_active = ix == active;
