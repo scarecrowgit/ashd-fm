@@ -1,14 +1,17 @@
-//! Preview pane 340 (SPEC §4.5) and the shared preview loading state.
+//! The details pane (the column at the right) and the shared preview loading state.
 //!
 //! `app.preview.data` always describes the cursor entry (or is `None` while loading / when
 //! the folder is empty). Quick Look reads the same data.
 //!
 //! OWNER: preview agent.
 //!
-//! Layout: header (name + meta label, bottom line) and a body that scrolls vertically inside
-//! the pane. The body is keyed by the previewed path: a new path gets a fresh scroll position
-//! and a 100 ms fade-in (the "crossfade" of SPEC §9). While a newer entry is loading the
-//! previous one stays on screen, so moving the cursor quickly never flickers.
+//! Layout: icon, name and one sentence about the file; the body by type (source lines, rows,
+//! a picture, facts) with what git says about the file under it; at the bottom the actions.
+//! Bodies are capped like the design draws them and scroll inside their cap. They are keyed by
+//! the previewed path: a new path starts at the top and fades in.
+//!
+//! While a newer entry loads the previous one stays on screen for a moment, so moving the
+//! cursor quickly never flickers; after that the pane shows what the list already knows.
 
 use std::{
     hash::{Hash, Hasher},
@@ -18,35 +21,42 @@ use std::{
 };
 
 use gpui::{
-    Animation, AnimationExt, AnyElement, Context, Div, FontWeight, HighlightStyle, Hsla, ObjectFit, SharedString,
-    StyledText, Window, div, img, prelude::*, px, relative,
+    Animation, AnimationExt, AnyElement, ClickEvent, Context, Div, Font, FontFeatures, FontStyle, FontWeight,
+    HighlightStyle, ObjectFit, SharedString, StyledText, Window, div, img, prelude::*, px, uniform_list,
 };
 
 use crate::{
-    app::FmApp,
-    fs_model::Entry,
-    git::Commit,
+    actions::ToggleQuickLook,
+    app::{FmApp, LoadState},
+    fs_model::{Entry, FileType, format_size},
+    git::{self, Commit, GitStatus},
     icons::{Icon, icon},
-    preview_content::{self, ArchiveEntry, FolderGit, Line, PreviewBody, PreviewData, Syn},
+    overlays::{self, MenuTarget},
+    preview_content::{self, ArchiveEntry, FolderGit, Line, PreviewBody, PreviewData, Syn, count},
+    quicklook,
     theme::{self, Theme, theme},
-    ui::{ButtonKind, button_small, label},
+    ui::{self, ButtonKind, TextTip, button_small, num, small},
 };
 
-/// Rows shown before "+ N more".
-const FOLDER_ROWS: usize = 12;
-const ARCHIVE_ROWS: usize = 14;
-const TEXT_LINES: usize = 60;
+/// Padding left and right of everything in the pane.
+const PAD: f32 = 20.;
+/// Rows of a folder or an archive on screen; the rest scrolls.
+const ROWS: usize = 8;
+const ROW_H: f32 = 32.;
+/// Source lines on screen; the rest scrolls.
+const LINES: usize = 26;
+const LINE_H: f32 = 19.;
 const MODIFIED_ROWS: usize = 6;
-/// Content width: pane − left line − 2 × padding.
-fn inner_width(pane: f32) -> f32 {
-    pane - 1. - 2. * PAD
-}
-const PAD: f32 = 16.;
-const IMAGE_MAX_H: f32 = 220.;
+const GIT_ROW_H: f32 = 24.;
+const IMAGE_MAX_H: f32 = 460.;
 /// Images larger than this are described but not decoded for the pane.
 const IMAGE_MAX_BYTES: u64 = 64 * 1024 * 1024;
-/// Preview swap (SPEC §9).
+/// Fade of a new body.
 const SWAP_MS: u64 = 100;
+/// How long the previous file (or folder) may stay while the next one loads.
+const STALE: Duration = Duration::from_millis(150);
+/// The cursor has to rest this long before git is asked about the file.
+const NOTE_DELAY: Duration = Duration::from_millis(70);
 
 pub struct PreviewState {
     /// Preview of the cursor entry. `None` while the first load is in flight or nothing is under the cursor.
@@ -54,15 +64,15 @@ pub struct PreviewState {
     /// A load for a newer cursor entry is running (`data` may still hold the previous entry).
     pub loading: bool,
     generation: u64,
+    /// What git says about this path ([`git::note`]).
+    note: Option<(PathBuf, SharedString)>,
     /// Archive currently being unpacked by `extract_here`.
     extracting: Option<PathBuf>,
-    /// Last failed extraction: (archive, message). Shown under that archive's buttons.
-    extract_error: Option<(PathBuf, SharedString)>,
 }
 
 impl PreviewState {
     pub fn new(_window: &mut Window, _cx: &mut Context<FmApp>) -> Self {
-        PreviewState { data: None, loading: false, generation: 0, extracting: None, extract_error: None }
+        PreviewState { data: None, loading: false, generation: 0, note: None, extracting: None }
     }
 }
 
@@ -72,10 +82,14 @@ pub fn on_cursor_changed(app: &mut FmApp, cx: &mut Context<FmApp>) {
     let generation = app.preview.generation;
     let Some(entry) = app.cursor_entry().cloned() else {
         app.preview.data = None;
+        app.preview.note = None;
         app.preview.loading = false;
         return;
     };
-    if app.preview.data.as_ref().is_some_and(|d| {
+    // Also when the file itself is the same: a commit does not touch it.
+    load_note(&entry, generation, cx);
+    let shown = app.preview.data.as_ref();
+    if shown.is_some_and(|d| {
         d.entry.path == entry.path
             && d.entry.modified == entry.modified
             && d.entry.size == entry.size
@@ -83,6 +97,19 @@ pub fn on_cursor_changed(app: &mut FmApp, cx: &mut Context<FmApp>) {
     }) {
         app.preview.loading = false;
         return;
+    }
+    if shown.is_some_and(|d| d.entry.path != entry.path) {
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(STALE).await;
+            this.update(cx, |this, cx| {
+                if this.preview.generation == generation && this.preview.loading {
+                    this.preview.data = None;
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
     }
     app.preview.loading = true;
     let task = cx.background_spawn(async move { preview_content::load(&entry) });
@@ -100,24 +127,42 @@ pub fn on_cursor_changed(app: &mut FmApp, cx: &mut Context<FmApp>) {
     .detach();
 }
 
-/// **Extract here**: unpack `archive` into the current directory off the main thread, then
-/// reload and put the cursor on the result. A single top-level entry keeps its own name;
-/// anything else goes into a new folder named after the archive stem. Existing files are
-/// never overwritten (`name 2` … on collisions). Also Quick Look's primary action for archives.
+fn load_note(entry: &Entry, generation: u64, cx: &mut Context<FmApp>) {
+    let (path, is_dir) = (entry.path.clone(), entry.is_dir);
+    cx.spawn(async move |this, cx| {
+        cx.background_executor().timer(NOTE_DELAY).await;
+        if !this.read_with(cx, |this, _| this.preview.generation == generation).unwrap_or(false) {
+            return;
+        }
+        let note = cx.background_spawn({
+            let path = path.clone();
+            async move { git::note(&path, is_dir) }
+        });
+        let note = note.await.map(|text| (path, SharedString::from(text)));
+        this.update(cx, |this, cx| {
+            if this.preview.generation == generation && this.preview.note != note {
+                this.preview.note = note;
+                cx.notify();
+            }
+        })
+        .ok();
+    })
+    .detach();
+}
+
+/// **Extract here**: unpack `archive` next to itself off the main thread, then reload and put
+/// the cursor on the result. A single top-level entry keeps its own name; anything else goes
+/// into a new folder named after the archive stem. Existing files are never overwritten
+/// (`name 2` … on collisions). Also Quick Look's primary action for archives.
 pub fn extract_here(app: &mut FmApp, archive: PathBuf, cx: &mut Context<FmApp>) {
     if app.preview.extracting.is_some() {
         return;
     }
-    // In a tag view the archive is unpacked next to itself.
-    let dest = match app.real_cwd() {
-        Some(dir) => dir.to_path_buf(),
-        None => archive.parent().map(std::path::Path::to_path_buf).unwrap_or_default(),
-    };
+    let Some(dest) = archive.parent().map(Path::to_path_buf) else { return };
     app.preview.extracting = Some(archive.clone());
-    app.preview.extract_error = None;
     cx.notify();
     let task = cx.background_spawn({
-        let (archive, dest) = (archive.clone(), dest.clone());
+        let dest = dest.clone();
         async move { preview_content::extract_archive(&archive, &dest) }
     });
     cx.spawn(async move |this, cx| {
@@ -130,7 +175,7 @@ pub fn extract_here(app: &mut FmApp, archive: PathBuf, cx: &mut Context<FmApp>) 
                         this.reload_and_focus(path, false, cx);
                     }
                 }
-                Err(message) => this.preview.extract_error = Some((archive, message.into())),
+                Err(message) => overlays::toast_error(this, format!("Nothing was extracted: {message}"), cx),
             }
             cx.notify();
         })
@@ -139,10 +184,7 @@ pub fn extract_here(app: &mut FmApp, archive: PathBuf, cx: &mut Context<FmApp>) 
     .detach();
 }
 
-/// True while `extract_here` is unpacking `archive`.
-pub fn is_extracting(app: &FmApp, archive: &Path) -> bool {
-    app.preview.extracting.as_deref() == Some(archive)
-}
+// ── render ───────────────────────────────────────────────────────────────────
 
 pub fn render(app: &mut FmApp, pane_width: f32, cx: &mut Context<FmApp>) -> AnyElement {
     let t = theme(cx).clone();
@@ -153,72 +195,58 @@ pub fn render(app: &mut FmApp, pane_width: f32, cx: &mut Context<FmApp>) -> AnyE
         .h_full()
         .flex()
         .flex_col()
-        .gap(px(14.))
-        .p(px(PAD))
         .border_l_1()
         .border_color(t.line)
-        .text_color(t.fg)
         .overflow_hidden();
 
+    let tab = app.tab();
+    // Several files: what they are together. One selected file is just the file.
+    let one = tab.selected.len() == 1 && tab.cursor_entry().is_some_and(|e| tab.is_selected(&e.path));
+    if !tab.selected.is_empty() && !one {
+        return pane.children(selection(app, &t, cx)).into_any_element();
+    }
+    // Nothing of the folder that is being left, once it is clear that the next one takes time.
+    if tab.load == LoadState::Loading && tab.loading_since.elapsed() >= STALE {
+        return pane.into_any_element();
+    }
+
     let Some(data) = app.preview.data.clone() else {
-        return if app.preview.loading {
-            pane.child(skeleton(&t)).into_any_element()
-        } else {
-            pane.child(label("Nothing selected", cx)).into_any_element()
-        };
+        let Some(entry) = app.cursor_entry() else { return pane.into_any_element() };
+        // Still loading: what the list knows.
+        let sentence = preview_content::sentence(entry, None);
+        return pane.child(header(entry.file_type.icon(), entry.name.clone(), sentence, &t, cx)).into_any_element();
     };
 
-    let header = div()
-        .flex()
-        .flex_col()
-        .flex_none()
-        .gap(px(4.))
-        .pb(px(12.))
-        .border_b_1()
-        .border_color(t.line)
-        .child(
-            div()
-                .font_family(t.font_mono.clone())
-                .text_size(px(14.))
-                .font_weight(FontWeight::MEDIUM)
-                .truncate()
-                .child(data.entry.name.clone()),
-        )
-        .child(label(data.meta.clone(), cx).truncate());
-
-    let content = match &data.body {
-        PreviewBody::Folder { items, git } => folder_body(&data, items, git.as_ref(), &t, cx),
-        PreviewBody::Text { lines, truncated } => text_body(lines, *truncated, data.entry.size == 0, &t, cx),
-        PreviewBody::Markdown { source_lines, .. } => text_body(source_lines, false, data.entry.size == 0, &t, cx),
-        PreviewBody::Image { path, width, height, meta, .. } => {
-            image_body(path, *width, *height, data.entry.size, meta, inner_width(pane_width), &t)
-        }
-        PreviewBody::Archive { summary, entries, .. } => archive_body(app, &data.entry, summary, entries, &t, cx),
-        PreviewBody::Other { meta } => meta_grid(meta, &t),
-        PreviewBody::Error(message) => div()
-            .font_family(t.font_mono.clone())
-            .text_size(px(11.5))
-            .line_height(relative(1.6))
-            .text_color(t.err)
-            .child(message.clone()),
-    };
-
-    let key = path_key(&data.entry.path);
+    let entry = &data.entry;
+    let key = path_key(&entry.path);
+    let note = app.preview.note.as_ref().filter(|(path, _)| *path == entry.path).map(|(_, text)| text.clone());
     let body = div()
-        .id(("preview-body", key))
         .flex_1()
         .min_h_0()
         .w_full()
-        .overflow_y_scroll()
-        .overflow_x_hidden()
-        .child(content.w_full())
+        .px(px(PAD))
+        .flex()
+        .flex_col()
+        .overflow_hidden()
+        .child(content(&data, key, pane_width - 1. - 2. * PAD, &t, cx))
+        .children(note.map(|text| {
+            small(text, cx).flex_none().text_color(t.fg_muted).mt(px(16.)).pt(px(12.)).border_t_1().border_color(t.line)
+        }))
+        .children(match &data.body {
+            PreviewBody::Folder { git: Some(git), .. } => Some(repository(git, &t, cx)),
+            _ => None,
+        })
         .with_animation(
             ("preview-swap", key),
             Animation::new(Duration::from_millis(SWAP_MS)).with_easing(theme::ease_standard),
             |el, delta| el.opacity(delta),
         );
 
-    pane.child(header).child(body).into_any_element()
+    pane.child(header(entry.file_type.icon(), entry.name.clone(), data.meta.clone(), &t, cx))
+        .child(body)
+        // A file chooser only looks: its buttons are in the bar below.
+        .when(app.picker.is_none(), |pane| pane.child(actions(app, &data, cx)))
+        .into_any_element()
 }
 
 fn path_key(path: &Path) -> u64 {
@@ -227,44 +255,210 @@ fn path_key(path: &Path) -> u64 {
     hasher.finish()
 }
 
-/// First load: header-shaped bars plus a few rows, pulsing like the list skeleton (SPEC §6).
-fn skeleton(t: &Theme) -> impl IntoElement + use<> {
-    let bar = |w: f32, h: f32| div().w(px(w)).h(px(h)).flex_none().bg(t.line);
+/// Icon and name, and a sentence under them.
+fn header(ic: Icon, name: SharedString, sentence: impl Into<SharedString>, t: &Theme, cx: &Context<FmApp>) -> Div {
     div()
+        .flex_none()
+        .pt(px(PAD))
+        .px(px(PAD))
+        .pb(px(16.))
+        .child(div().flex().items_center().gap(px(12.)).child(icon(ic, 20.).text_color(t.fg_muted)).child(heading(name, t).flex_1()))
+        .child(small(sentence, cx).mt(px(6.)))
+}
+
+/// 18/23, medium, strong, one line.
+pub fn heading(text: SharedString, t: &Theme) -> Div {
+    div()
+        .min_w_0()
+        .truncate()
+        .text_size(px(theme::TEXT_HEADING))
+        .line_height(px(23.))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(t.fg_strong)
+        .child(text)
+}
+
+fn actions(app: &FmApp, data: &PreviewData, cx: &mut Context<FmApp>) -> Div {
+    let entry = data.entry.clone();
+    let kind = quicklook::primary_kind(&entry, Some(data));
+    let busy = app.preview.extracting.as_deref() == Some(entry.path.as_path());
+    let primary = button_small("preview-open", if busy { "Extracting…" } else { kind.label() }, ButtonKind::Secondary, cx);
+    let primary = if busy {
+        primary.opacity(0.6).cursor_default()
+    } else {
+        let entry = entry.clone();
+        primary.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| quicklook::run_primary(this, entry.clone(), kind, cx)))
+    };
+    div()
+        .flex_none()
         .flex()
-        .flex_col()
-        .gap(px(10.))
-        .child(bar(150., 14.))
-        .child(bar(210., 9.))
-        .child(div().h(px(1.)).w_full().mt(px(2.)).mb(px(4.)).bg(t.line))
-        .children([190., 240., 130., 220., 170.].into_iter().map(|w| bar(w, 10.)))
-        .with_animation(
-            "preview-skeleton",
-            Animation::new(Duration::from_millis(1400)).repeat().with_easing(gpui::pulsating_between(0.35, 0.8)),
-            |el, delta| el.opacity(delta),
+        .items_center()
+        .gap(px(8.))
+        .py(px(14.))
+        .px(px(PAD))
+        .child(primary)
+        .child(
+            button_small("preview-look", "Quick Look", ButtonKind::Secondary, cx)
+                .on_click(|_, window, cx| window.dispatch_action(Box::new(ToggleQuickLook), cx)),
+        )
+        .child(div().flex_1())
+        .child(
+            ui::icon_button("preview-more", Icon::More, cx)
+                .tooltip(|_, cx| cx.new(|_| TextTip("More".into())).into())
+                .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
+                    let target = MenuTarget::Entry(entry.path.clone());
+                    overlays::open_context_menu(this, target, ev.position(), window, cx)
+                })),
         )
 }
 
-fn syn_color(syn: Syn, t: &Theme) -> Hsla {
-    match syn {
-        Syn::Plain => t.fg,
-        Syn::Keyword => t.syn_keyword,
-        Syn::String => t.syn_string,
-        Syn::Number => t.syn_number,
-        Syn::Comment => t.syn_comment,
+// ── bodies ───────────────────────────────────────────────────────────────────
+
+fn content(data: &Arc<PreviewData>, key: u64, width: f32, t: &Theme, cx: &Context<FmApp>) -> AnyElement {
+    let ruled = |pad: f32| div().w_full().min_h_0().flex().flex_col().border_t_1().border_color(t.line).pt(px(pad));
+    let say = |text: SharedString| ruled(14.).flex_none().child(small(text, cx).text_color(t.fg_muted)).into_any_element();
+    match &data.body {
+        PreviewBody::Text { .. } | PreviewBody::Markdown { .. } if data.entry.size == 0 => say("The file is empty.".into()),
+        PreviewBody::Text { .. } | PreviewBody::Markdown { .. } => ruled(14.).child(source(data, key, t)).into_any_element(),
+        PreviewBody::Folder { items, .. } if items.is_empty() => say("Nothing in it.".into()),
+        PreviewBody::Folder { items, .. } => {
+            let rows = {
+                let (data, t) = (data.clone(), t.clone());
+                rows(key, items.len(), move |ix| match &data.body {
+                    PreviewBody::Folder { items, .. } => items.get(ix).map(|item| entry_row(item, &t)),
+                    _ => None,
+                })
+            };
+            ruled(8.).child(rows).children(space_link(cx)).into_any_element()
+        }
+        PreviewBody::Archive { entries, .. } if entries.is_empty() => say("Nothing in it.".into()),
+        PreviewBody::Archive { entries, .. } => {
+            let shown: Arc<Vec<ArchiveEntry>> = Arc::new(top_of(entries));
+            let t = t.clone();
+            let rows = rows(key, shown.len(), move |ix| {
+                let item = shown.get(ix)?;
+                let indent = ROW_INDENT * item.depth as f32;
+                Some(item_row(ROW_H, indent, item.file_type().icon(), item.name.clone(), item.size_label(), &t))
+            });
+            ruled(8.).child(rows).children(space_link(cx)).into_any_element()
+        }
+        PreviewBody::Image { path, width: w, height: h, .. } => image(path, *w, *h, data.entry.size, width, t),
+        PreviewBody::Other { meta } => ruled(8.).flex_none().child(facts(meta, 80., t, cx)).into_any_element(),
+        PreviewBody::Error(message) => say(message.clone()),
     }
 }
 
-/// One source line as a single text element with colour runs. Inherits font, size and line
-/// height from its parent; never wraps (the parent clips).
+const ROW_INDENT: f32 = 22.;
+
+/// SEAM for the space view (`src/space.rs`): the link "Where did the space go?" goes here, under
+/// the rows of a folder or an archive. Return a `ui::link(..).mt(px(12.)).flex_none()` whose
+/// `on_click(_cx.listener(..))` opens the view.
+fn space_link(_cx: &Context<FmApp>) -> Option<AnyElement> {
+    None
+}
+
+/// What lies at the top of an archive. When that is one folder, also what is in it.
+fn top_of(entries: &[ArchiveEntry]) -> Vec<ArchiveEntry> {
+    let roots = entries.iter().filter(|e| e.depth == 0).count();
+    entries.iter().filter(|e| e.depth == 0 || (roots == 1 && e.depth == 1)).cloned().collect()
+}
+
+/// Up to [`ROWS`] rows, 32 high; more of them scroll.
+fn rows(key: u64, count: usize, row: impl Fn(usize) -> Option<Div> + 'static) -> impl IntoElement {
+    uniform_list(("preview-rows", key), count, move |range, _, _| range.filter_map(&row).collect())
+        .w_full()
+        .h(px(ROW_H * count.min(ROWS) as f32))
+        .min_h_0()
+}
+
+/// A row that names something: icon 16, name, and meta in mono at the right.
+pub fn item_row(height: f32, indent: f32, ic: Icon, name: SharedString, meta: String, t: &Theme) -> Div {
+    div()
+        .h(px(height))
+        .w_full()
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap(px(12.))
+        .pl(px(indent))
+        .child(icon(ic, 16.).text_color(t.fg_muted))
+        .child(div().flex_1().min_w_0().truncate().text_color(t.fg).child(name))
+        .child(
+            div()
+                .flex_none()
+                .font_family(t.font_mono.clone())
+                .text_size(px(12.))
+                .line_height(px(16.))
+                .text_color(t.fg_subtle)
+                .child(meta),
+        )
+}
+
+fn entry_row(entry: &Entry, t: &Theme) -> Div {
+    item_row(ROW_H, 0., entry.file_type.icon(), entry.name.clone(), entry.list_size(), t)
+}
+
+/// The pane for several selected files: how much they are together, and each of them.
+fn selection(app: &FmApp, t: &Theme, cx: &Context<FmApp>) -> [AnyElement; 2] {
+    let tab = app.tab();
+    let picked: Vec<Entry> = tab.visible_entries().filter(|e| tab.is_selected(&e.path)).cloned().collect();
+    let folders = picked.iter().filter(|e| e.is_dir).count();
+    let files = picked.len() - folders;
+    let size = format_size(picked.iter().filter(|e| !e.is_dir).map(|e| e.size).sum());
+    // What a folder holds is not known, so it is never part of the sum.
+    let sentence = match (folders, files) {
+        (0, _) => format!("{size} together"),
+        (_, 0) => count(folders, "folder"),
+        _ => format!("{} and {}, the files {size} together", count(folders, "folder"), count(files, "file")),
+    };
+    let list = {
+        let (picked, t) = (picked.clone(), t.clone());
+        uniform_list("preview-picked", picked.len(), move |range, _, _| {
+            range.filter_map(|ix| picked.get(ix)).map(|entry| entry_row(entry, &t)).collect()
+        })
+        .size_full()
+    };
+    [
+        header(Icon::Copy, count(picked.len(), "item").into(), sentence, t, cx).into_any_element(),
+        div()
+            .flex_1()
+            .min_h_0()
+            .mx(px(PAD))
+            .pt(px(8.))
+            .border_t_1()
+            .border_color(t.line)
+            .child(list)
+            .into_any_element(),
+    ]
+}
+
+// ── source text (shared with Quick Look) ──────────────────────────────────────
+
+/// Mono without ligatures: `!=` stays two characters.
+pub fn code_font(t: &Theme) -> Font {
+    Font { features: FontFeatures::disable_ligatures(), ..gpui::font(t.font_mono.clone()) }
+}
+
+/// One source line as a single text element: keywords bright and medium, comments subtle and
+/// italic. Inherits font, size and line height from its parent; never wraps (the parent clips).
 pub fn styled_line(line: &Line, t: &Theme) -> StyledText {
     let mut text = String::new();
     let mut highlights = Vec::with_capacity(line.len());
     for span in line {
         let start = text.len();
         text.push_str(&span.text);
-        if span.syn != Syn::Plain && text.len() > start {
-            let style = HighlightStyle { color: Some(syn_color(span.syn, t)), ..Default::default() };
+        let style = match span.syn {
+            Syn::Plain => continue,
+            Syn::Keyword => {
+                HighlightStyle { color: Some(t.syn_keyword), font_weight: Some(FontWeight::MEDIUM), ..Default::default() }
+            }
+            Syn::String => HighlightStyle::color(t.syn_string),
+            Syn::Number => HighlightStyle::color(t.syn_number),
+            Syn::Comment => {
+                HighlightStyle { color: Some(t.syn_comment), font_style: Some(FontStyle::Italic), ..Default::default() }
+            }
+        };
+        if text.len() > start {
             highlights.push((start..text.len(), style));
         }
     }
@@ -275,210 +469,130 @@ pub fn styled_line(line: &Line, t: &Theme) -> StyledText {
     StyledText::new(text).with_highlights(highlights)
 }
 
-fn more_label(text: String, cx: &Context<FmApp>) -> Div {
-    label(text, cx).mt(px(4.))
-}
-
-fn text_body(lines: &[Line], truncated: bool, empty_file: bool, t: &Theme, cx: &Context<FmApp>) -> Div {
-    if empty_file {
-        return div().child(label("empty file", cx));
+/// The lines of a text or Markdown file as rows with numbers, `size` px mono on `line_h` px.
+/// Returns how many rows there are and the row maker for a `uniform_list`.
+pub fn code_rows(data: &Arc<PreviewData>, size: f32, line_h: f32, t: &Theme) -> (usize, impl Fn(usize) -> Div + 'static) {
+    fn lines(data: &PreviewData) -> (&[Line], bool) {
+        match &data.body {
+            PreviewBody::Text { lines, truncated } => (lines, *truncated),
+            PreviewBody::Markdown { source_lines, .. } => (source_lines, false),
+            _ => (&[], false),
+        }
     }
-    let mut col = div()
-        .flex()
-        .flex_col()
-        .font_family(t.font_mono.clone())
-        .text_size(px(11.5))
-        .line_height(relative(1.7))
-        .text_color(t.fg)
-        .children(
-            lines
-                .iter()
-                .take(TEXT_LINES)
-                .map(|line| div().w_full().whitespace_nowrap().overflow_hidden().child(styled_line(line, t))),
-        );
-    if lines.len() > TEXT_LINES {
-        let more = lines.len() - TEXT_LINES;
-        col = col.child(more_label(format!("+ {more}{} more lines", if truncated { "+" } else { "" }), cx));
-    }
-    col
-}
-
-/// icon 13 · name (mono 11.5, flexible, ellipsis) · right-aligned muted size.
-fn entry_row(ic: Icon, icon_color: Hsla, name: SharedString, size: SharedString, indent: f32, t: &Theme) -> Div {
-    div()
-        .flex()
-        .items_center()
-        .gap(px(10.))
-        .pl(px(indent))
-        .font_family(t.font_mono.clone())
-        .text_size(px(11.5))
-        .child(icon(ic, 13.).text_color(icon_color))
-        .child(div().flex_1().min_w_0().truncate().child(name))
-        .child(div().flex_none().text_size(px(11.)).text_color(t.fg_muted).child(size))
-}
-
-fn folder_body(data: &PreviewData, items: &[Entry], git: Option<&FolderGit>, t: &Theme, cx: &Context<FmApp>) -> Div {
-    let mut col = div().flex().flex_col().gap(px(10.));
-    if items.is_empty() {
-        col = col.child(label("empty folder", cx));
-    }
-    col = col.children(items.iter().take(FOLDER_ROWS).map(|item| {
-        entry_row(item.file_type.icon(), t.fg, item.display_name(), item.size_label().into(), 0., t)
-    }));
-    let total = data.folder_total.max(items.len());
-    if total > FOLDER_ROWS {
-        col = col.child(label(format!("+ {} more", total - FOLDER_ROWS), cx));
-    }
-    if let Some(git) = git {
-        col = col.child(git_summary(&data.entry, git, t, cx));
-    }
-    col
-}
-
-fn git_summary(entry: &Entry, git: &FolderGit, t: &Theme, cx: &Context<FmApp>) -> Div {
-    let mono = |color: Hsla| div().font_family(t.font_mono.clone()).text_size(px(11.5)).text_color(color);
-    let commit_row = |commit: &Commit| {
-        div()
+    let (count, truncated) = (lines(data).0.len(), lines(data).1);
+    // The mono font is 0.6 em wide.
+    let gutter = (count.max(1).to_string().len() as f32 * size * 0.6 + 1.).max(26.);
+    let (data, t) = (data.clone(), t.clone());
+    let row = move |ix: usize| {
+        let row = div()
+            .h(px(line_h))
+            .w_full()
             .flex()
-            .gap(px(8.))
-            .child(mono(t.accent).flex_none().child(commit.hash.clone()))
-            .child(mono(t.fg).flex_1().min_w_0().truncate().child(commit.subject.clone()))
-            .child(mono(t.fg_muted).flex_none().child(commit.age.clone()))
+            .gap(px(14.))
+            .overflow_hidden()
+            .whitespace_nowrap()
+            .font(code_font(&t))
+            .text_size(px(size))
+            .line_height(px(line_h))
+            .text_color(t.fg_muted);
+        let number = div().w(px(gutter)).flex_none().flex().justify_end().text_color(t.fg_subtle);
+        match lines(&data).0.get(ix) {
+            Some(line) => row
+                .child(number.child(SharedString::from((ix + 1).to_string())))
+                .child(div().flex_1().min_w_0().overflow_hidden().child(styled_line(line, &t))),
+            None => row.child(number).child(div().text_color(t.fg_subtle).child("The file goes on.")),
+        }
     };
-    let modified_row = |name: &SharedString| {
-        div()
-            .flex()
-            .gap(px(8.))
-            .child(mono(t.warn).flex_none().child("M"))
-            .child(mono(t.fg_muted).flex_1().min_w_0().truncate().child(name.clone()))
-    };
-    let mut col = div()
-        .flex()
-        .flex_col()
-        .gap(px(6.))
-        .mt(px(8.))
-        .child(label(format!("git · {}/", entry.name), cx).truncate())
-        .children(git.commits.iter().take(2).map(commit_row))
-        .children(git.modified.iter().take(MODIFIED_ROWS).map(modified_row));
-    if git.commits.is_empty() && git.modified.is_empty() {
-        col = col.child(mono(t.fg_muted).child("no commits yet"));
-    }
-    if git.modified.len() > MODIFIED_ROWS {
-        col = col.child(label(format!("+ {} more modified", git.modified.len() - MODIFIED_ROWS), cx));
-    }
-    col
+    (count + truncated as usize, row)
 }
 
-/// 2 columns `90px | 1fr`, gap 4 10, mono 11.5, keys muted.
-fn meta_grid(meta: &[(SharedString, SharedString)], t: &Theme) -> Div {
-    div().flex().flex_col().gap(px(4.)).font_family(t.font_mono.clone()).text_size(px(11.5)).children(meta.iter().map(
-        |(key, value)| {
-            div()
-                .flex()
-                .gap(px(10.))
-                .child(div().w(px(90.)).flex_none().truncate().text_color(t.fg_muted).child(key.clone()))
-                .child(div().flex_1().min_w_0().truncate().child(value.clone()))
-        },
-    ))
+fn source(data: &Arc<PreviewData>, key: u64, t: &Theme) -> impl IntoElement {
+    let (count, row) = code_rows(data, 12., LINE_H, t);
+    uniform_list(("preview-text", key), count, move |range, _, _| range.map(&row).collect())
+        .w_full()
+        .h(px(LINE_H * count.min(LINES) as f32))
+        .min_h_0()
 }
 
-fn image_body(
-    path: &Path,
-    width: u32,
-    height: u32,
-    file_size: u64,
-    meta: &[(SharedString, SharedString)],
-    inner_width: f32,
-    t: &Theme,
-) -> Div {
-    // The box hugs the image's aspect ratio when the header told us the size.
-    let box_w = inner_width - 2.;
-    let box_h = if width > 0 && height > 0 {
-        (box_w * height as f32 / width as f32).clamp(48., IMAGE_MAX_H)
-    } else {
-        150.
+// ── picture, facts, git ───────────────────────────────────────────────────────
+
+fn image(path: &Path, width: u32, height: u32, file_size: u64, pane: f32, t: &Theme) -> AnyElement {
+    // The frame takes the shape of the picture when the header told us the size.
+    let inner = pane - 2.;
+    let (w, h) = (width as f32, height as f32);
+    let frame_h = match (width, height) {
+        (0, _) | (_, 0) => 180.,
+        _ if w < inner => h,
+        _ => inner * h / w,
     };
     let muted = t.fg_muted;
-    let placeholder = move || icon(Icon::Image, 26.).text_color(muted).into_any_element();
+    let placeholder = move || {
+        div()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(icon(FileType::Image.icon(), 36.).text_color(muted))
+            .into_any_element()
+    };
     let picture = if file_size <= IMAGE_MAX_BYTES {
         img(path.to_path_buf())
             .size_full()
-            .object_fit(ObjectFit::Contain)
+            .rounded(t.radius_row - px(1.))
+            .object_fit(if w >= inner { ObjectFit::Contain } else { ObjectFit::ScaleDown })
             .with_fallback(placeholder)
             .into_any_element()
     } else {
         placeholder()
     };
     div()
-        .flex()
-        .flex_col()
-        .gap(px(10.))
-        .child(
-            div()
-                .w_full()
-                .h(px(box_h + 2.))
-                .flex_none()
-                .flex()
-                .items_center()
-                .justify_center()
-                .bg(t.bg)
-                .border_1()
-                .border_color(t.line)
-                .overflow_hidden()
-                .child(picture),
-        )
-        .child(meta_grid(meta, t))
+        .w_full()
+        .h(px(frame_h.clamp(48., IMAGE_MAX_H) + 2.))
+        .min_h_0()
+        .border_1()
+        .border_color(t.line)
+        .rounded(t.radius_row)
+        .overflow_hidden()
+        .child(picture)
+        .into_any_element()
 }
 
-fn archive_body(
-    app: &FmApp,
-    entry: &Entry,
-    summary: &SharedString,
-    entries: &[ArchiveEntry],
-    t: &Theme,
-    cx: &Context<FmApp>,
-) -> Div {
-    let mut col = div()
-        .flex()
-        .flex_col()
-        .gap(px(6.))
-        .child(label(summary.clone(), cx).truncate())
-        .children(entries.iter().take(ARCHIVE_ROWS).map(|e| {
-            let (ic, name, size): (Icon, SharedString, SharedString) = if e.is_dir {
-                (Icon::Folder, format!("{}/", e.name).into(), "".into())
-            } else {
-                (Icon::File, e.name.clone(), crate::fs_model::format_size(e.size).into())
-            };
-            // Deep trees stop indenting before the name column disappears.
-            entry_row(ic, t.fg_muted, name, size, 14. * e.depth.min(8) as f32, t)
-        }));
-    if entries.len() > ARCHIVE_ROWS {
-        col = col.child(label(format!("+ {} more", entries.len() - ARCHIVE_ROWS), cx));
-    }
+/// Facts as two columns: what in 13 subtle (`key_w` px wide), the value in mono 13.
+pub fn facts(meta: &[(SharedString, SharedString)], key_w: f32, t: &Theme, cx: &gpui::App) -> Div {
+    div().flex().flex_col().children(meta.iter().map(|(key, value)| {
+        div()
+            .h(px(28.))
+            .flex()
+            .items_center()
+            .gap(px(12.))
+            .child(small(key.clone(), cx).w(px(key_w)).flex_none())
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .font_family(t.font_mono.clone())
+                    .text_size(px(theme::TEXT_SMALL))
+                    .text_color(t.fg)
+                    .child(value.clone()),
+            )
+    }))
+}
 
-    let busy = is_extracting(app, &entry.path);
-    let small = |b: gpui::Stateful<Div>| b.h(px(28.));
-    let mut extract =
-        small(button_small("preview-extract", if busy { "Extracting…" } else { "Extract here" }, ButtonKind::Primary, cx));
-    if busy || app.preview.extracting.is_some() {
-        extract = extract.opacity(0.6).cursor_default();
-    } else {
-        let archive = entry.path.clone();
-        extract = extract.on_click(cx.listener(move |this, _, _, cx| extract_here(this, archive.clone(), cx)));
-    }
-    // Browse: placeholder — browsing inside archives is not implemented yet.
-    let browse = small(button_small("preview-browse", "Browse", ButtonKind::Secondary, cx));
-    col = col.child(div().flex().gap(px(6.)).mt(px(10.)).child(extract).child(browse));
-
-    if let Some((_, message)) = app.preview.extract_error.as_ref().filter(|(path, _)| *path == entry.path) {
-        col = col.child(
-            div()
-                .font_family(t.font_mono.clone())
-                .text_size(px(11.5))
-                .line_height(relative(1.6))
-                .text_color(t.err)
-                .child(message.clone()),
-        );
-    }
-    col
+/// The root of a repository: its last commits and the files that differ from them.
+fn repository(git: &FolderGit, t: &Theme, cx: &Context<FmApp>) -> Div {
+    let row = || div().h(px(GIT_ROW_H)).flex().items_center().gap(px(12.));
+    let text = |text: SharedString| small(text, cx).flex_1().min_w_0().truncate().text_color(t.fg_muted);
+    let commit = |commit: &Commit| row().child(text(commit.subject.clone())).child(num(commit.age.clone(), cx).flex_none());
+    let modified = |name: &SharedString| {
+        let mark = GitStatus::Modified;
+        row().child(num(mark.letter(), cx).flex_none().text_color(mark.color(t))).child(text(name.clone()))
+    };
+    let more = git.modified.len().saturating_sub(MODIFIED_ROWS);
+    div()
+        .flex_none()
+        .mt(px(12.))
+        .children(git.commits.iter().map(commit))
+        .children(git.modified.iter().take(MODIFIED_ROWS).map(modified))
+        .when(more > 0, |d| d.child(row().child(small(format!("and {}", count(more, "more file")), cx))))
 }

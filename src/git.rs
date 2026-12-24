@@ -1,11 +1,13 @@
 //! Git integration for the current directory: per-file status letters (list view git
-//! column), branch / ahead / modified (footer), recent commits (folder preview).
+//! column), branch / ahead / modified (footer), recent commits (folder preview), and the
+//! sentence the details pane shows about one file ([`note`]).
 //!
 //! OWNER: sidebar agent. `refresh` shells out to the `git` CLI on the background executor;
 //! when `git` is missing or the directory is not in a repository the state is simply empty.
 
 use std::{
     collections::HashMap,
+    ffi::OsStr,
     path::{Path, PathBuf},
     process::{Command, Stdio},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -13,7 +15,7 @@ use std::{
 
 use gpui::{AppContext as _, Context, Hsla, SharedString};
 
-use crate::{app::FmApp, theme::Theme};
+use crate::{app::FmApp, fs_model::format_count, preview_content::run_with_timeout, theme::Theme};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum GitStatus {
@@ -298,5 +300,201 @@ fn format_age(secs: u64) -> String {
         s if s < 60 * DAY => format!("{}w", s / (7 * DAY)),
         s if s < 365 * DAY => format!("{}mo", s / (30 * DAY)),
         s => format!("{}y", s / (365 * DAY)),
+    }
+}
+
+// ── the note about one file (details pane) ────────────────────────────────────
+
+/// A cold `git diff` over a big folder takes a while; the note is not worth waiting longer.
+const NOTE_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// How a file or folder differs from the last commit.
+#[derive(Default, Debug, PartialEq, Eq)]
+struct Changes {
+    branch: String,
+    /// It is in git and differs from the last commit.
+    changed: bool,
+    /// The file itself (or everything in the folder) is new: staged, or not known to git at all.
+    staged_new: bool,
+    untracked: bool,
+    conflict: bool,
+    /// New things inside a folder that git does know.
+    new_inside: usize,
+    /// Lines added and removed; `None` when nothing in it is text or git cannot tell.
+    lines: Option<(usize, usize)>,
+}
+
+/// What git has to say about `path`: `On main, changed since the last commit: 38 lines added,
+/// 2 removed.` `None` outside a repository and for things without changes. BLOCKING: background
+/// executor only.
+pub fn note(path: &Path, is_dir: bool) -> Option<String> {
+    // The root of a repository speaks for itself, anything else is asked for from the outside.
+    let (dir, name) = if is_dir && path.join(".git").exists() {
+        (path, OsStr::new("."))
+    } else {
+        (path.parent()?, path.file_name()?)
+    };
+    let run = |args: &[&str]| {
+        let mut all = vec![OsStr::new("--literal-pathspecs"), OsStr::new("-C"), dir.as_os_str()];
+        all.extend(args.iter().map(|a| OsStr::new(*a)));
+        all.extend([OsStr::new("--"), name]);
+        run_with_timeout("git", &all, NOTE_TIMEOUT)
+    };
+    let status = run(&["status", "--porcelain=v2", "--branch", "-z"])?;
+    let mut changes = parse_changes(&status, is_dir);
+    if changes.changed || changes.staged_new {
+        changes.lines = run(&["diff", "--numstat", "--no-ext-diff", "--no-textconv", "HEAD"])
+            .and_then(|out| parse_numstat(&out));
+    }
+    note_text(&changes, is_dir)
+}
+
+/// Reads `git status --porcelain=v2 --branch -z -- <one path>`.
+fn parse_changes(status: &str, is_dir: bool) -> Changes {
+    let mut changes = Changes::default();
+    let (mut oid, mut known, mut added) = ("", 0, 0);
+    let mut records = status.split('\0');
+    while let Some(rec) = records.next() {
+        let Some((kind, rest)) = rec.split_once(' ') else { continue };
+        match kind {
+            "#" => {
+                if let Some(head) = rest.strip_prefix("branch.head ") {
+                    changes.branch = head.to_string();
+                } else if let Some(id) = rest.strip_prefix("branch.oid ") {
+                    oid = id;
+                }
+            }
+            "1" | "2" => {
+                if kind == "2" {
+                    records.next(); // the old path
+                }
+                known += 1;
+                added += (xy_status(rest) == GitStatus::Added || rest.starts_with("AM")) as usize;
+            }
+            "u" => changes.conflict = true,
+            // A folder git knows nothing in is reported as `folder/`, else each new thing in it.
+            "?" if is_dir && !rest.ends_with('/') => changes.new_inside += 1,
+            "?" => changes.untracked = true,
+            _ => {}
+        }
+    }
+    if changes.branch == "(detached)" {
+        changes.branch = oid.chars().take(7).collect();
+    }
+    // A folder may have old files next to the added ones: only a file is surely new.
+    changes.staged_new = !is_dir && added > 0;
+    changes.changed = known > 0 && !changes.staged_new;
+    changes
+}
+
+/// Sum of `git diff --numstat` (`38\t2\tpath`; binary files say `-\t-`).
+fn parse_numstat(out: &str) -> Option<(usize, usize)> {
+    let mut sum = None;
+    for line in out.lines() {
+        let mut fields = line.split('\t').map(|n| n.parse::<usize>().ok());
+        if let (Some(Some(added)), Some(Some(removed))) = (fields.next(), fields.next()) {
+            let (a, r) = sum.unwrap_or((0, 0));
+            sum = Some((a + added, r + removed));
+        }
+    }
+    sum.filter(|lines| *lines != (0, 0))
+}
+
+fn note_text(changes: &Changes, is_dir: bool) -> Option<String> {
+    let lines = |n: usize| if n == 1 { "1 line".to_string() } else { format!("{} lines", format_count(n)) };
+    let what = if changes.conflict {
+        "with a merge conflict to settle.".to_string()
+    } else if changes.untracked {
+        "not in git yet.".to_string()
+    } else if changes.staged_new {
+        match changes.lines {
+            Some((added, _)) => format!("added but not committed yet: {}.", lines(added)),
+            None => "added but not committed yet.".to_string(),
+        }
+    } else if changes.changed {
+        let detail = match changes.lines {
+            Some((added, 0)) => format!(": {} added", lines(added)),
+            Some((0, removed)) => format!(": {} removed", lines(removed)),
+            Some((added, removed)) => format!(": {} added, {} removed", lines(added), format_count(removed)),
+            None => String::new(),
+        };
+        format!("changed since the last commit{detail}.")
+    } else if is_dir && changes.new_inside > 0 {
+        String::new()
+    } else {
+        return None;
+    };
+    let new_inside = match changes.new_inside {
+        0 => String::new(),
+        1 => "1 new item in it is not in git yet.".to_string(),
+        n => format!("{} new items in it are not in git yet.", format_count(n)),
+    };
+    let sentences = if what.is_empty() || new_inside.is_empty() {
+        format!("{what}{new_inside}")
+    } else {
+        format!("{what} {new_inside}")
+    };
+    Some(if changes.branch.is_empty() { sentences } else { format!("On {}, {sentences}", changes.branch) })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn note_wording() {
+        let base = || Changes { branch: "main".into(), changed: true, ..Default::default() };
+        let say = |lines| note_text(&Changes { lines, ..base() }, false).unwrap();
+        assert_eq!(say(Some((38, 2))), "On main, changed since the last commit: 38 lines added, 2 removed.");
+        assert_eq!(say(Some((1, 0))), "On main, changed since the last commit: 1 line added.");
+        assert_eq!(say(Some((0, 3))), "On main, changed since the last commit: 3 lines removed.");
+        assert_eq!(say(None), "On main, changed since the last commit.");
+        assert_eq!(note_text(&Changes { changed: false, ..base() }, false), None);
+        assert_eq!(parse_numstat("38\t2\ta\n1\t0\tb\n-\t-\tc.png\n"), Some((39, 2)));
+        assert_eq!(parse_numstat("-\t-\tc.png\n"), None);
+    }
+
+    #[test]
+    fn notes_from_a_repository() {
+        let dir = std::env::temp_dir().join(format!("fm-git-note-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("old")).unwrap();
+        let git = |args: &[&str]| {
+            Command::new("git")
+                .arg("-C")
+                .arg(&dir)
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.org", "-c", "commit.gpgsign=false"])
+                .args(args)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success())
+        };
+        if !git(&["init", "-q", "-b", "main"]) {
+            return; // no git on this machine
+        }
+        let write = |name: &str, text: &str| fs::write(dir.join(name), text).unwrap();
+        write("a.txt", "1\n2\n3\n");
+        write("same.txt", "x\n");
+        write("old/b.txt", "b\n");
+        assert!(git(&["add", "."]) && git(&["commit", "-q", "-m", "one"]));
+        write("a.txt", "1\ntwo\n3\n4\n");
+        write("[new].txt", "n\n");
+        write("staged.txt", "s\nt\n");
+        assert!(git(&["add", "staged.txt"]));
+        write("old/c.txt", "c\n");
+        fs::create_dir(dir.join("fresh")).unwrap();
+        write("fresh/d.txt", "d\n");
+        let say = |name: &str, is_dir| note(&dir.join(name), is_dir);
+        assert_eq!(say("a.txt", false).unwrap(), "On main, changed since the last commit: 2 lines added, 1 removed.");
+        assert_eq!(say("same.txt", false), None);
+        assert_eq!(say("[new].txt", false).unwrap(), "On main, not in git yet.");
+        assert_eq!(say("staged.txt", false).unwrap(), "On main, added but not committed yet: 2 lines.");
+        assert_eq!(say("old", true).unwrap(), "On main, 1 new item in it is not in git yet.");
+        assert_eq!(say("fresh", true).unwrap(), "On main, not in git yet.");
+        let all = note(&dir, true).unwrap();
+        assert!(all.starts_with("On main, changed since the last commit: 4 lines added, 1 removed. "), "{all}");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

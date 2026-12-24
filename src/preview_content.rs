@@ -54,6 +54,8 @@ pub enum MdBlock {
     ListItem { depth: usize, ordered: Option<u64>, text: SharedString },
     Code { lang: SharedString, lines: Vec<Line> },
     Quote { text: SharedString },
+    /// Cells with inline markup flattened. `header` may be all blank.
+    Table { header: Vec<SharedString>, rows: Vec<Vec<SharedString>> },
     Rule,
 }
 
@@ -66,6 +68,33 @@ pub struct ArchiveEntry {
     pub is_dir: bool,
     /// Uncompressed bytes.
     pub size: u64,
+    /// Folders only: how many folders and files are directly inside.
+    pub folders: usize,
+    pub files: usize,
+}
+
+impl ArchiveEntry {
+    pub fn file_type(&self) -> FileType {
+        FileType::from_name(&self.name, self.is_dir)
+    }
+
+    /// `18K` for files; `4 folders`, `3 files` or `7 items` for folders.
+    pub fn size_label(&self) -> String {
+        if !self.is_dir {
+            return fs_model::format_size(self.size);
+        }
+        match (self.folders, self.files) {
+            (0, 0) => String::new(),
+            (0, n) => count(n, "file"),
+            (n, 0) => count(n, "folder"),
+            (a, b) => count(a + b, "item"),
+        }
+    }
+}
+
+/// `1 file`, `1 204 files`.
+pub fn count(n: usize, what: &str) -> String {
+    format!("{} {what}{}", fs_model::format_count(n), if n == 1 { "" } else { "s" })
 }
 
 #[derive(Clone, Debug)]
@@ -76,11 +105,13 @@ pub enum PreviewBody {
     Text { lines: Vec<Line>, truncated: bool },
     /// `source_lines` is the highlighted raw text (preview pane); `blocks` the rendered form (Quick Look).
     Markdown { blocks: Vec<MdBlock>, source_lines: Vec<Line> },
-    /// `meta` rows for the pane's grid: size (`1400 × 200`), format, colours, created.
-    Image { path: PathBuf, width: u32, height: u32, format: SharedString, meta: Vec<(SharedString, SharedString)> },
-    /// `summary` like `zstd · 2.8M → 11.4M · 214 files`.
-    Archive { summary: SharedString, packed: u64, unpacked: u64, files: usize, entries: Vec<ArchiveEntry> },
-    /// Video / audio / PDF / unknown binary: just facts, e.g. ("duration", "3:12"), ("pages", "14").
+    /// `width` and `height` are 0 when the file does not say (SVG, damaged files).
+    Image { path: PathBuf, width: u32, height: u32, format: SharedString },
+    /// `summary` like `312 files, 604M unpacked. Packed to 30%.` `partial`: the archive was too
+    /// long to read to the end, so `unpacked` and `files` are lower bounds.
+    Archive { summary: SharedString, packed: u64, unpacked: u64, files: usize, partial: bool, entries: Vec<ArchiveEntry> },
+    /// Video / audio / PDF / unknown binary: just facts, e.g. ("Length", "3:12"), ("Pages", "14").
+    /// The first one is always the kind.
     Other { meta: Vec<(SharedString, SharedString)> },
     Error(SharedString),
 }
@@ -95,7 +126,7 @@ pub struct FolderGit {
 #[derive(Clone, Debug)]
 pub struct PreviewData {
     pub entry: Entry,
-    /// Label line under the name: `markdown · 2.1K · rw-r--r--` or `folder · 12 items · 13 Nov 12:47`.
+    /// The sentence under the name: `Nix source, 6.8K, changed 13:02` (see [`sentence`]).
     pub meta: SharedString,
     pub body: PreviewBody,
     /// Folders only: number of non-hidden children before `MAX_DIR_ITEMS` was applied to
@@ -129,37 +160,114 @@ const MAX_MD_BLOCKS: usize = 2000;
 /// Build the preview for `entry`. BLOCKING (disk, maybe subprocesses): background executor only.
 /// Never panics: any internal failure becomes `PreviewBody::Error`.
 pub fn load(entry: &Entry) -> PreviewData {
-    let meta: SharedString = meta_line(entry).into();
     let (body, folder_total) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| load_body(entry)))
-        .unwrap_or_else(|_| (PreviewBody::Error("preview failed".into()), 0));
-    PreviewData { entry: entry.clone(), meta, body, folder_total }
+        .unwrap_or_else(|_| (PreviewBody::Error("This file cannot be shown.".into()), 0));
+    PreviewData { entry: entry.clone(), meta: sentence(entry, Some(&body)).into(), body, folder_total }
 }
 
-/// `type · size · perms` for files, `folder · n items · mtime` for folders (SPEC §4.5; the
-/// folder size is left out because computing it means walking the tree).
-pub fn meta_line(entry: &Entry) -> String {
-    if entry.is_dir {
-        let count = match entry.child_count {
-            Some(1) => "1 item".to_string(),
-            Some(n) => format!("{n} items"),
-            None => "— items".to_string(),
-        };
-        format!("folder · {count} · {}", fs_model::format_mtime(entry.modified))
-    } else {
-        format!(
-            "{} · {} · {}",
-            entry.file_type.label(),
-            fs_model::format_size(entry.size),
-            fs_model::format_perms(entry.mode)
-        )
+/// What a file is, in words: `Nix source`, `Markdown`, `PNG`, `Archive`.
+pub fn kind_name(entry: &Entry) -> String {
+    let ext = entry.extension().unwrap_or("").to_lowercase();
+    let source = |language: &str| format!("{language} source");
+    match (entry.file_type, ext.as_str()) {
+        (FileType::Folder, _) => "Folder".into(),
+        (FileType::Markdown, _) => "Markdown".into(),
+        (FileType::Archive, _) => "Archive".into(),
+        (FileType::Pdf, _) => "PDF".into(),
+        (FileType::Image, "jpg") => "JPEG".into(),
+        (FileType::Image, "") => "Picture".into(),
+        (FileType::Image, _) => ext.to_uppercase(),
+        (FileType::Audio, _) => format!("{} audio", ext.to_uppercase()),
+        (FileType::Video, _) => format!("{} video", ext.to_uppercase()),
+        (FileType::Code, "") => match entry.name.to_lowercase().as_str() {
+            "justfile" => "Recipes for just".into(),
+            "makefile" => "Recipes for make".into(),
+            "dockerfile" | "containerfile" => "Container recipe".into(),
+            _ => "Source".into(),
+        },
+        (FileType::Code, ext) => match ext {
+            "nix" => source("Nix"),
+            "rs" => source("Rust"),
+            "py" => source("Python"),
+            "js" | "jsx" => source("JavaScript"),
+            "ts" | "tsx" => source("TypeScript"),
+            "c" => source("C"),
+            "h" => "C header".into(),
+            "cpp" => source("C++"),
+            "hpp" => "C++ header".into(),
+            "go" => source("Go"),
+            "java" => source("Java"),
+            "kt" => source("Kotlin"),
+            "lua" => source("Lua"),
+            "rb" => source("Ruby"),
+            "php" => source("PHP"),
+            "swift" => source("Swift"),
+            "zig" => source("Zig"),
+            "hs" => source("Haskell"),
+            "ex" | "exs" => source("Elixir"),
+            "vim" => source("Vim"),
+            "el" => source("Emacs Lisp"),
+            "sh" | "bash" | "zsh" | "fish" => "Shell script".into(),
+            "lock" => "Lock file".into(),
+            "ini" | "conf" | "cfg" => "Settings".into(),
+            "mk" | "cmake" => "Build rules".into(),
+            "yml" => "YAML".into(),
+            _ => ext.to_uppercase(),
+        },
+        (FileType::Text, "log") => "Log".into(),
+        (FileType::Text, "csv" | "tsv") => format!("{} table", ext.to_uppercase()),
+        (FileType::Text, _) => "Text".into(),
+        (FileType::Binary, "") => "File".into(),
+        (FileType::Binary, _) => format!("{} file", ext.to_uppercase()),
     }
+}
+
+/// One line about a file: `Nix source, 6.8K, changed 13:02`, `Folder, 6 items, changed 14:20`,
+/// `PNG, 1280×720, 88K, changed 9 Nov`. Without a `body` (not loaded yet) it says what the
+/// directory listing knows.
+pub fn sentence(entry: &Entry, body: Option<&PreviewBody>) -> String {
+    let mut parts = vec![kind_name(entry)];
+    match body {
+        Some(PreviewBody::Image { width, height, format, .. }) => {
+            if !format.is_empty() {
+                parts[0] = format.to_string();
+            }
+            if *width > 0 && *height > 0 {
+                parts.push(format!("{width}×{height}"));
+            }
+        }
+        Some(PreviewBody::Archive { files, partial, .. }) => {
+            parts.push(format!("{}{}", if *partial { "more than " } else { "" }, count(*files, "file")));
+        }
+        // An unknown extension that turned out to be readable.
+        Some(PreviewBody::Text { .. }) if entry.file_type == FileType::Binary => parts[0] = "Text".into(),
+        Some(PreviewBody::Other { meta }) => {
+            let fact = |key: &str| meta.iter().find(|(k, _)| k.as_ref() == key).map(|(_, v)| v.to_string());
+            if let Some(kind) = fact("Kind") {
+                parts[0] = kind;
+            }
+            parts.extend(fact("Frame"));
+            parts.extend(fact("Length"));
+            parts.extend(fact("Pages").map(|n| if n == "1" { "1 page".into() } else { format!("{n} pages") }));
+        }
+        _ => {}
+    }
+    if !entry.is_dir {
+        parts.push(fs_model::format_size(entry.size));
+    } else if entry.child_count.is_some() {
+        parts.push(entry.list_size());
+    }
+    if entry.modified.is_some() {
+        parts.push(format!("changed {}", fs_model::format_changed(entry.modified)));
+    }
+    parts.join(", ")
 }
 
 fn load_body(entry: &Entry) -> (PreviewBody, usize) {
     let md = match fs::metadata(&entry.path) {
         Ok(md) => md,
         Err(err) => {
-            let msg = if entry.is_symlink { "broken link".to_string() } else { io_message(&err) };
+            let msg = if entry.is_symlink { "The link leads nowhere.".to_string() } else { io_message(&err) };
             return (PreviewBody::Error(msg.into()), 0);
         }
     };
@@ -170,15 +278,15 @@ fn load_body(entry: &Entry) -> (PreviewBody, usize) {
         // FIFOs, sockets and devices are never opened: reading them can block forever.
         let ft = md.file_type();
         let kind = if ft.is_fifo() {
-            "fifo"
+            "Named pipe"
         } else if ft.is_socket() {
-            "socket"
+            "Socket"
         } else if ft.is_char_device() {
-            "character device"
+            "Character device"
         } else if ft.is_block_device() {
-            "block device"
+            "Block device"
         } else {
-            "special file"
+            "Special file"
         };
         let mut meta = base_meta(entry);
         if let Some(first) = meta.first_mut() {
@@ -189,7 +297,7 @@ fn load_body(entry: &Entry) -> (PreviewBody, usize) {
     let body = match entry.file_type {
         FileType::Folder => return load_folder(entry),
         FileType::Text | FileType::Code | FileType::Markdown => load_text(entry),
-        FileType::Image => load_image(entry, &md),
+        FileType::Image => load_image(entry),
         FileType::Archive => load_archive(entry, md.len()),
         // `.txz`, `.tbz2`, `.jar` …: archives fs_model does not classify as such.
         FileType::Binary if ArchiveFormat::detect(&entry.name).is_some() => load_archive(entry, md.len()),
@@ -208,8 +316,8 @@ fn load_body(entry: &Entry) -> (PreviewBody, usize) {
 
 fn io_message(err: &io::Error) -> String {
     match err.kind() {
-        io::ErrorKind::PermissionDenied => "permission denied".into(),
-        io::ErrorKind::NotFound => "no longer exists".into(),
+        io::ErrorKind::PermissionDenied => "You are not allowed to read it.".into(),
+        io::ErrorKind::NotFound => "It is not there any more.".into(),
         _ => err.to_string(),
     }
 }
@@ -218,19 +326,13 @@ fn row(k: &str, v: impl Into<SharedString>) -> (SharedString, SharedString) {
     (SharedString::from(k.to_string()), v.into())
 }
 
-/// Facts every file has: type, size, modified, permissions.
+/// Facts every file has: kind, size, changed, access.
 fn base_meta(entry: &Entry) -> Vec<(SharedString, SharedString)> {
-    let kind = match (entry.file_type, entry.extension()) {
-        (FileType::Binary, Some(ext)) => format!("{} file", ext.to_lowercase()),
-        (FileType::Binary, None) => "binary".to_string(),
-        (ft, Some(ext)) => format!("{} · {}", ft.label(), ext.to_lowercase()),
-        (ft, None) => ft.label().to_string(),
-    };
     vec![
-        row("type", kind),
-        row("size", fs_model::format_size(entry.size)),
-        row("modified", fs_model::format_mtime(entry.modified)),
-        row("perms", fs_model::format_perms(entry.mode)),
+        row("Kind", kind_name(entry)),
+        row("Size", format!("{}, {} bytes", fs_model::format_size(entry.size), fs_model::format_count(entry.size as usize))),
+        row("Changed", fs_model::format_mtime(entry.modified)),
+        row("Access", fs_model::format_perms(entry.mode)),
     ]
 }
 
@@ -238,7 +340,7 @@ fn base_meta(entry: &Entry) -> Vec<(SharedString, SharedString)> {
 
 /// Run a command and return its stdout, or `None` if it is missing, fails, prints more than
 /// 256K or does not finish within `timeout` (it is killed then).
-fn run_with_timeout(program: &str, args: &[&OsStr], timeout: Duration) -> Option<String> {
+pub(crate) fn run_with_timeout(program: &str, args: &[&OsStr], timeout: Duration) -> Option<String> {
     let mut child = Command::new(program)
         .args(args)
         .stdin(Stdio::null())
@@ -591,6 +693,8 @@ static SHELL: Lang = Lang {
 static NIX: Lang = Lang {
     keywords: &[
         "assert", "else", "false", "if", "import", "in", "inherit", "let", "null", "or", "rec", "then", "true", "with",
+        // The parts of a flake.
+        "description", "follows", "inputs", "modules", "outputs", "system", "url",
     ],
     line_comments: &["#"],
     block_comment: C_BLOCK,
@@ -1192,8 +1296,8 @@ fn markup_line(line: &str, mut i: usize, st: &mut TokState, out: &mut Out) {
     }
 }
 
-/// Raw markdown the way the prototype's pane shows it: headings in the keyword colour, prose
-/// in the string colour, code (fenced or inline) in `fg`, fences / quotes / comments muted.
+/// Raw markdown: everything that is markup (headings, fences, quotes, comments) steps back like
+/// a comment, prose and code stay as they are.
 fn markdown_source_line(line: &str, st: &mut TokState, out: &mut Out) {
     let trimmed = line.trim_start();
     let is_fence = trimmed.starts_with("```") || trimmed.starts_with("~~~");
@@ -1213,7 +1317,7 @@ fn markdown_source_line(line: &str, st: &mut TokState, out: &mut Out) {
     }
     let hashes = trimmed.chars().take_while(|c| *c == '#').count();
     if (1..=6).contains(&hashes) && trimmed[hashes..].chars().next().is_none_or(|c| c == ' ') {
-        out.push(Syn::Keyword, line);
+        out.push(Syn::Comment, line);
         return;
     }
     if trimmed.starts_with('>') || trimmed.starts_with("<!--") {
@@ -1253,6 +1357,8 @@ pub fn markdown_blocks(text: &str) -> Vec<MdBlock> {
         lists: Vec<(Option<u64>, bool)>,
         quote: usize,
         code: Option<(String, String)>,
+        /// (header, rows, the row being read)
+        table: Option<(Vec<SharedString>, Vec<Vec<SharedString>>, Vec<SharedString>)>,
     }
 
     impl Builder {
@@ -1279,8 +1385,8 @@ pub fn markdown_blocks(text: &str) -> Vec<MdBlock> {
         }
     }
 
-    let mut b = Builder { blocks: Vec::new(), buf: String::new(), lists: Vec::new(), quote: 0, code: None };
-    let options = Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
+    let mut b = Builder { blocks: Vec::new(), buf: String::new(), lists: Vec::new(), quote: 0, code: None, table: None };
+    let options = Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS | Options::ENABLE_TABLES;
     for event in Parser::new_ext(text, options) {
         if b.blocks.len() >= MAX_MD_BLOCKS {
             break;
@@ -1310,6 +1416,10 @@ pub fn markdown_blocks(text: &str) -> Vec<MdBlock> {
                     };
                     b.code = Some((lang, String::new()));
                 }
+                Tag::Table(_) => {
+                    b.flush();
+                    b.table = Some(Default::default());
+                }
                 _ => {}
             },
             Event::End(tag) => match tag {
@@ -1331,6 +1441,27 @@ pub fn markdown_blocks(text: &str) -> Vec<MdBlock> {
                 TagEnd::List(_) => {
                     b.flush();
                     b.lists.pop();
+                }
+                TagEnd::TableCell => {
+                    let cell = std::mem::take(&mut b.buf).trim().to_string();
+                    if let Some((_, _, row)) = &mut b.table {
+                        row.push(cell.into());
+                    }
+                }
+                TagEnd::TableHead => {
+                    if let Some((header, _, row)) = &mut b.table {
+                        *header = std::mem::take(row);
+                    }
+                }
+                TagEnd::TableRow => {
+                    if let Some((_, rows, row)) = &mut b.table {
+                        rows.push(std::mem::take(row));
+                    }
+                }
+                TagEnd::Table => {
+                    if let Some((header, rows, _)) = b.table.take() {
+                        b.blocks.push(MdBlock::Table { header, rows });
+                    }
                 }
                 TagEnd::CodeBlock => {
                     if let Some((lang, code)) = b.code.take() {
@@ -1359,7 +1490,7 @@ pub fn markdown_blocks(text: &str) -> Vec<MdBlock> {
 
 // ────────────────────────────────────────────── image ──────────────────────────────────────────
 
-fn load_image(entry: &Entry, md: &fs::Metadata) -> PreviewBody {
+fn load_image(entry: &Entry) -> PreviewBody {
     let ext = entry.extension().unwrap_or("").to_lowercase();
     let head = read_capped(&entry.path, 64).unwrap_or_default();
     let sniffed = imagesize::image_type(&head).ok();
@@ -1379,30 +1510,7 @@ fn load_image(entry: &Entry, md: &fs::Metadata) -> PreviewBody {
         _ if ext == "jpg" => "JPEG".into(),
         _ => ext.to_uppercase(),
     };
-    // PNG: the colour type is byte 25 of the header.
-    let colour = if head.starts_with(b"\x89PNG") && head.len() > 25 {
-        match head[25] {
-            0 => Some("Gray"),
-            2 => Some("RGB"),
-            3 => Some("Indexed"),
-            4 => Some("Gray · Alpha"),
-            6 => Some("RGBA"),
-            _ => None,
-        }
-    } else {
-        None
-    };
-    let mut meta = Vec::new();
-    if width > 0 && height > 0 {
-        meta.push(row("size", format!("{width} × {height}")));
-    }
-    meta.push(row("format", match colour {
-        Some(c) => format!("{format} · {c}"),
-        None => format.clone(),
-    }));
-    meta.push(row("created", fs_model::format_mtime(md.created().ok().or(entry.modified))));
-    meta.push(row("file size", fs_model::format_size(entry.size)));
-    PreviewBody::Image { path: entry.path.clone(), width, height, format: format.into(), meta }
+    PreviewBody::Image { path: entry.path.clone(), width, height, format: format.into() }
 }
 
 // ─────────────────────────────────────────── media / pdf ───────────────────────────────────────
@@ -1448,18 +1556,18 @@ fn parse_ffprobe(out: &str) -> Vec<(SharedString, SharedString)> {
             _ => {}
         }
         if let (Some(w), Some(h), None) = (w, h, &dims) {
-            dims = Some(format!("{w} × {h}"));
+            dims = Some(format!("{w}×{h}"));
         }
     }
     let mut rows = Vec::new();
     if let Some(d) = duration {
-        rows.push(row("duration", format_duration(d)));
+        rows.push(row("Length", format_duration(d)));
     }
     if let Some(d) = dims {
-        rows.push(row("frame", d));
+        rows.push(row("Frame", d));
     }
     if !codecs.is_empty() {
-        rows.push(row("codec", codecs.join(" · ")));
+        rows.push(row("Codec", codecs.join(", ")));
     }
     rows
 }
@@ -1471,9 +1579,9 @@ fn load_pdf(entry: &Entry) -> PreviewBody {
             let Some((k, v)) = line.split_once(':') else { continue };
             let v = v.trim();
             match k.trim() {
-                "Pages" => meta.push(row("pages", v.to_string())),
-                "Title" if !v.is_empty() => meta.push(row("title", v.to_string())),
-                "Page size" => meta.push(row("page size", v.to_string())),
+                "Pages" => meta.push(row("Pages", v.to_string())),
+                "Title" if !v.is_empty() => meta.push(row("Title", v.to_string())),
+                "Page size" => meta.push(row("Page size", v.to_string())),
                 _ => {}
             }
         }
@@ -1601,7 +1709,7 @@ fn list_archive(path: &Path, format: ArchiveFormat) -> Result<Listing, String> {
     let file = fs::File::open(path).map_err(|e| io_message(&e))?;
     let mut listing = Listing::default();
     if format == ArchiveFormat::Zip {
-        let mut zip = zip::ZipArchive::new(io::BufReader::new(file)).map_err(|e| format!("not a readable zip: {e}"))?;
+        let mut zip = zip::ZipArchive::new(io::BufReader::new(file)).map_err(|e| format!("This zip cannot be read: {e}."))?;
         let until = Instant::now() + ARCHIVE_BUDGET;
         for ix in 0..zip.len() {
             if ix >= MAX_ARCHIVE_SCAN || (ix % 512 == 0 && Instant::now() >= until) {
@@ -1625,7 +1733,7 @@ fn list_archive(path: &Path, format: ArchiveFormat) -> Result<Listing, String> {
             Err(err) => {
                 // Budget exhausted or truncated / corrupt stream: keep what we have.
                 if seen == 0 && err.kind() != io::ErrorKind::TimedOut {
-                    return Err(format!("not a readable {} archive", format.label()));
+                    return Err(format!("This {} archive cannot be read.", format.label()));
                 }
                 listing.partial = true;
                 break;
@@ -1701,21 +1809,32 @@ pub fn build_archive_tree(raw: &[RawEntry], cap: usize) -> Vec<ArchiveEntry> {
             break;
         }
         let node = &nodes[id];
-        out.push(ArchiveEntry { name: node.name.clone().into(), depth, is_dir: node.is_dir, size: node.size });
+        let folders = node.children.iter().filter(|kid| nodes[**kid].is_dir).count();
+        out.push(ArchiveEntry {
+            name: node.name.clone().into(),
+            depth,
+            is_dir: node.is_dir,
+            size: node.size,
+            folders,
+            files: node.children.len() - folders,
+        });
         stack.extend(sorted_children(&nodes, id).into_iter().rev().map(|kid| (kid, depth + 1)));
     }
     out
 }
 
-/// `zstd · 2.8M → 11.4M · 214 files`
-pub fn archive_summary(compression: &str, packed: u64, unpacked: u64, files: usize, partial: bool) -> String {
-    format!(
-        "{compression} · {} → {}{plus} · {files}{plus} {}",
-        fs_model::format_size(packed),
-        fs_model::format_size(unpacked),
-        if files == 1 && !partial { "file" } else { "files" },
-        plus = if partial { "+" } else { "" },
-    )
+/// `312 files, 604M unpacked. Packed to 30%.` The second sentence is left out when packing
+/// gained nothing or not everything was read.
+pub fn archive_summary(packed: u64, unpacked: u64, files: usize, partial: bool) -> String {
+    let (files, size) = (count(files, "file"), fs_model::format_size(unpacked));
+    if partial {
+        return format!("More than {files}, more than {size} unpacked. It is too long to read to the end.");
+    }
+    let mut text = format!("{files}, {size} unpacked.");
+    if packed < unpacked {
+        text += &format!(" Packed to {}%.", (packed as f64 / unpacked as f64 * 100.).round().max(1.));
+    }
+    text
 }
 
 fn load_archive(entry: &Entry, packed: u64) -> PreviewBody {
@@ -1725,10 +1844,11 @@ fn load_archive(entry: &Entry, packed: u64) -> PreviewBody {
     };
     match list_archive(&entry.path, format) {
         Ok(listing) => PreviewBody::Archive {
-            summary: archive_summary(format.label(), packed, listing.unpacked, listing.files, listing.partial).into(),
+            summary: archive_summary(packed, listing.unpacked, listing.files, listing.partial).into(),
             packed,
             unpacked: listing.unpacked,
             files: listing.files,
+            partial: listing.partial,
             entries: build_archive_tree(&listing.raw, MAX_ARCHIVE_ENTRIES),
         },
         Err(err) => PreviewBody::Error(err.into()),
@@ -1922,7 +2042,7 @@ mod tests {
     fn markdown_source_and_blocks() {
         let src = "# dots\n\nniri + *ags* rice, see [the docs](https://example.org) and `code`.\n\n## install\n```sh\n./install.sh --theme ash # go\n```\n\n- rail\n- status\n  1. nested one\n  2. nested two\n\n> quoted\n> text\n\n---\n\n- [x] done\n";
         let lines = highlight("md", src);
-        assert_eq!(flat(&lines)[0], vec![(Syn::Keyword, "# dots".to_string())]);
+        assert_eq!(flat(&lines)[0], vec![(Syn::Comment, "# dots".to_string())]);
         assert_eq!(syn_of(&lines[2], "niri"), Syn::String);
         assert_eq!(syn_of(&lines[2], "`code`"), Syn::Plain);
         assert_eq!(syn_of(&lines[5], "```sh"), Syn::Comment);
@@ -1960,12 +2080,51 @@ mod tests {
     }
 
     #[test]
-    fn meta_lines() {
-        assert_eq!(meta_line(&entry("README.md", false)), "markdown · 2.1K · rw-r--r--");
-        assert_eq!(meta_line(&entry("niri", true)), "folder · 12 items · —");
+    fn sentences() {
+        let say = |name: &str, dir| sentence(&entry(name, dir), None);
+        assert_eq!(say("README.md", false), "Markdown, 2.1K");
+        assert_eq!(say("flake.nix", false), "Nix source, 2.1K");
+        assert_eq!(say("flake.lock", false), "Lock file, 2.1K");
+        assert_eq!(say("justfile", false), "Recipes for just, 2.1K");
+        assert_eq!(say("data.json", false), "JSON, 2.1K");
+        assert_eq!(say("notes", false), "Text, 2.1K");
+        assert_eq!(say("a.iso", false), "ISO file, 2.1K");
+        assert_eq!(say("niri", true), "Folder, 12 items");
         let mut one = entry("x", true);
         one.child_count = Some(1);
-        assert_eq!(meta_line(&one), "folder · 1 item · —");
+        assert_eq!(sentence(&one, None), "Folder, 1 item");
+        one.modified = Some(SystemTime::now());
+        assert!(sentence(&one, None).starts_with("Folder, 1 item, changed "));
+
+        let image = PreviewBody::Image { path: "/x".into(), width: 1280, height: 720, format: "PNG".into() };
+        assert_eq!(sentence(&entry("p.png", false), Some(&image)), "PNG, 1280×720, 2.1K");
+        let archive = |partial| PreviewBody::Archive {
+            summary: "".into(),
+            packed: 1,
+            unpacked: 2,
+            files: 1204,
+            partial,
+            entries: Vec::new(),
+        };
+        assert_eq!(sentence(&entry("a.zip", false), Some(&archive(false))), "Archive, 1 204 files, 2.1K");
+        assert_eq!(sentence(&entry("a.zip", false), Some(&archive(true))), "Archive, more than 1 204 files, 2.1K");
+        let pdf = PreviewBody::Other { meta: vec![row("Kind", "PDF"), row("Pages", "14")] };
+        assert_eq!(sentence(&entry("a.pdf", false), Some(&pdf)), "PDF, 14 pages, 2.1K");
+    }
+
+    #[test]
+    fn markdown_tables() {
+        let blocks = markdown_blocks("| a | b |\n|---|---|\n| `x` | one **two** |\n| y | |\n\nafter\n");
+        match &blocks[0] {
+            MdBlock::Table { header, rows } => {
+                assert_eq!(header.iter().map(|c| c.as_ref()).collect::<Vec<_>>(), ["a", "b"]);
+                assert_eq!(rows.len(), 2);
+                assert_eq!(rows[0].iter().map(|c| c.as_ref()).collect::<Vec<_>>(), ["x", "one two"]);
+                assert_eq!(rows[1].iter().map(|c| c.as_ref()).collect::<Vec<_>>(), ["y", ""]);
+            }
+            other => panic!("expected a table, got {other:?}"),
+        }
+        assert!(matches!(&blocks[1], MdBlock::Paragraph { text } if text.as_ref() == "after"));
     }
 
     #[test]
@@ -2035,12 +2194,12 @@ mod tests {
         assert_eq!(archive_stem("weird.7z"), "weird");
         assert_eq!(ArchiveFormat::detect("x.tar.bz2").map(|f| f.0), Some(ArchiveFormat::TarBz2));
         assert_eq!(ArchiveFormat::detect("x.gz"), None);
-        assert_eq!(
-            archive_summary("zstd", 2936013, 11953767, 214, false),
-            "zstd · 2.8M → 11M · 214 files"
-        );
-        assert_eq!(archive_summary("zip", 10, 20, 1, false), "zip · 10B → 20B · 1 file");
-        assert_eq!(archive_summary("gzip", 10, 20, 3, true), "gzip · 10B → 20B+ · 3+ files");
+        assert_eq!(archive_summary(2936013, 11953767, 214, false), "214 files, 11M unpacked. Packed to 25%.");
+        assert_eq!(archive_summary(20, 10, 1, false), "1 file, 10B unpacked.");
+        assert!(archive_summary(10, 20, 3, true).starts_with("More than 3 files, more than 20B unpacked."));
+        let tree = build_archive_tree(&[raw("a/b/c", false, 1), raw("a/d", false, 1), raw("a/b/e", false, 1)], 10);
+        let labels: Vec<String> = tree.iter().map(|e| e.size_label()).collect();
+        assert_eq!(labels, ["2 items", "2 files", "1B", "1B", "1B"]);
     }
 
     /// A scratch directory under the system temp dir, removed on drop.
@@ -2101,14 +2260,11 @@ mod tests {
         let bz = write_tar(bzip2::write::BzEncoder::new(Vec::new(), bzip2::Compression::fast()), &files);
         fs::write(dir.join("dots.tar.bz2"), bz.finish().unwrap()).unwrap();
 
-        for (name, label) in
-            [("dots.tar", "tar"), ("dots.tar.gz", "gzip"), ("dots.tar.zst", "zstd"), ("dots.txz", "xz"), ("dots.tar.bz2", "bzip2")]
-        {
+        for name in ["dots.tar", "dots.tar.gz", "dots.tar.zst", "dots.txz", "dots.tar.bz2"] {
             let data = load(&Entry::from_path(&dir.join(name)).unwrap());
             match &data.body {
                 PreviewBody::Archive { summary, unpacked, files, entries, .. } => {
-                    assert!(summary.starts_with(label), "{name}: {summary}");
-                    assert!(summary.ends_with("16B · 3 files"), "{name}: {summary}");
+                    assert!(summary.starts_with("3 files, 16B unpacked."), "{name}: {summary}");
                     assert_eq!((*unpacked, *files), (16, 3), "{name}");
                     let names: Vec<&str> = entries.iter().map(|e| e.name.as_ref()).collect();
                     assert_eq!(names, ["dots", "niri", "config.kdl", "a.txt", "README.md"], "{name}");
@@ -2213,11 +2369,9 @@ mod tests {
         assert!(matches!(body("noext.weird"), PreviewBody::Text { .. }));
         assert!(matches!(body("notes.md"), PreviewBody::Markdown { blocks, source_lines } if blocks.len() == 2 && source_lines.len() == 3));
         match body("p.png") {
-            PreviewBody::Image { width, height, format, meta, .. } => {
+            PreviewBody::Image { width, height, format, .. } => {
                 assert_eq!((width, height), (1400, 200));
                 assert_eq!(format.as_ref(), "PNG");
-                assert_eq!(meta[0].1.as_ref(), "1400 × 200");
-                assert_eq!(meta[1].1.as_ref(), "PNG · RGBA");
             }
             other => panic!("expected image, got {other:?}"),
         }
