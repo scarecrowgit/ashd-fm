@@ -5,6 +5,7 @@ Part of a niri desktop rice; two themes (Lumen, Ash).
 
 - list and grid views, tabs, live filter, recursive search, editable path bar with autocomplete
 - preview pane and Quick Look (`space`): syntax-highlighted text, rendered Markdown, images, archives
+- "Where did the space go?": what takes the room inside a folder, biggest first, measured in the background
 - copy / move / link jobs with progress, pause, conflict dialog and undo; trash; inline rename
 - extract archives in place (`e` or the context menu): zip, tar.*, single `.gz/.xz/.zst/.bz2`,
   and 7z / rar when `7z`, `bsdtar` or `unrar` is installed

@@ -437,7 +437,7 @@ pub fn render(app: &mut FmApp, window: &mut Window, cx: &mut Context<FmApp>) -> 
             let rows = rows(scan);
             let cursor = level.cursor;
             page.child(bar(&app.space, &rows, cx))
-                .children(rows.into_iter().enumerate().map(|(ix, row)| render_row(ix, row, cursor == Some(ix), side, cx)))
+                .children(rows.into_iter().enumerate().map(|(ix, row)| render_row(ix, row, cursor == Some(ix), cx)))
         }
     };
 
@@ -493,7 +493,7 @@ fn bar(state: &SpaceState, rows: &[Row], cx: &Context<FmApp>) -> AnyElement {
         .into_any_element()
 }
 
-fn render_row(ix: usize, row: Row, is_cursor: bool, side: f32, cx: &mut Context<FmApp>) -> AnyElement {
+fn render_row(ix: usize, row: Row, is_cursor: bool, cx: &mut Context<FmApp>) -> AnyElement {
     let t = theme(cx).clone();
     let known = row.bytes.is_some();
     let strong = if known { t.fg_strong } else { t.fg_muted };
@@ -526,7 +526,7 @@ fn render_row(ix: usize, row: Row, is_cursor: bool, side: f32, cx: &mut Context<
         .child(ui::num(percent(&row), cx).w(px(56.)).flex_none().text_right())
         .child(heading(row.bytes.map_or("—".into(), format_size)).w(px(96.)).flex_none().text_right())
         // In the margin: the size is flush with the edge of the row.
-        .when(is_cursor, |d| d.child(ui::tick(cx).right(px(-side / 3.))))
+        .when(is_cursor, |d| d.child(ui::tick(cx).right(px(-18.))))
         .when(row.folder.is_some(), |d| {
             d.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| open_row(this, ix, cx)))
         })
