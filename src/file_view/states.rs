@@ -4,8 +4,8 @@
 use std::{path::Path, sync::atomic::Ordering, time::Duration};
 
 use gpui::{
-    Animation, AnimationElement, AnimationExt, AnyElement, Context, ElementId, Hsla, SharedString, Styled, Window, div,
-    linear_color_stop, linear_gradient, prelude::*, px, relative,
+    Animation, AnimationElement, AnimationExt, AnyElement, Context, ElementId, HighlightStyle, Hsla, SharedString, Styled,
+    StyledText, Window, div, linear_color_stop, linear_gradient, prelude::*, px, relative,
 };
 
 use crate::{
@@ -39,8 +39,8 @@ pub fn loading(app: &FmApp, cx: &mut Context<FmApp>) -> AnyElement {
     let tab = app.tab();
     let shown = tab.loading_since.elapsed() >= LOADING_DELAY;
     let text = match tab.found.load(Ordering::Relaxed) {
-        0 => "Reading…".to_string(),
-        n => format!("Reading {} {}…", fs_model::format_count(n), if n == 1 { "item" } else { "items" }),
+        0 => SharedString::from("Reading…"),
+        n => format!("Reading {} {}…", fs_model::format_count(n), if n == 1 { "item" } else { "items" }).into(),
     };
     let ends = [t.spectrum[0], t.spectrum[4]].map(|c| alpha(c, 0.));
     let stops: Vec<Hsla> = [ends[0]].into_iter().chain(t.spectrum).chain([ends[1]]).collect();
@@ -63,21 +63,25 @@ pub fn loading(app: &FmApp, cx: &mut Context<FmApp>) -> AnyElement {
             }))
         },
     );
-    let words = div().flex().with_animation(
+    let words = div().text_color(subtle).with_animation(
         "loading-words",
         Animation::new(Duration::from_millis(1800)).repeat(),
         move |el, delta| {
             // The same light on the letters: brightest at the middle, gone a fifth away.
-            el.children(text.chars().enumerate().map(|(n, ch)| {
+            let light_at = |n: usize| {
                 let x = n as f32 * 0.012;
-                let distance = [2. * delta - 1., 2. * delta + 1.]
-                    .map(|start| ((x - start) / 2. - 0.5).abs())
-                    .into_iter()
-                    .fold(f32::MAX, f32::min);
-                let light = (1. - distance / 0.2).clamp(0., 1.);
-                let color = Hsla { l: subtle.l + (strong.l - subtle.l) * light, ..subtle };
-                div().text_color(color).child(if ch == ' ' { '\u{a0}'.to_string() } else { ch.to_string() })
-            }))
+                let distance = [2. * delta - 1., 2. * delta + 1.].map(|start| ((x - start) / 2. - 0.5).abs());
+                (1. - distance[0].min(distance[1]) / 0.2).clamp(0., 1.)
+            };
+            let highlights: Vec<_> = text
+                .char_indices()
+                .enumerate()
+                .map(|(n, (at, ch))| {
+                    let color = Hsla { l: subtle.l + (strong.l - subtle.l) * light_at(n), ..subtle };
+                    (at..at + ch.len_utf8(), HighlightStyle { color: Some(color), ..Default::default() })
+                })
+                .collect();
+            el.child(StyledText::new(text.clone()).with_highlights(highlights))
         },
     );
     div()

@@ -73,8 +73,7 @@ pub struct FileViewState {
     width: Rc<Cell<f32>>,
     rename_input: Entity<TextInput>,
     rename: Option<RenameState>,
-    /// The entry the last click was on: a double click counts only if both were on the same
-    /// one (the first can move the rows, by closing the selection bar).
+    /// The entry of the last plain click: what a double click opens.
     clicked: Option<PathBuf>,
     drop: DropState,
     marquee: marquee::MarqueeState,
@@ -239,7 +238,15 @@ fn on_entry_click(app: &mut FmApp, row: usize, path: &PathBuf, ev: &ClickEvent, 
     if std::mem::take(&mut app.files.marquee.suppress_click) {
         return; // this mouse-up ended a rubber band
     }
-    let again = app.files.clicked.replace(path.clone()).as_ref() == Some(path);
+    // The first click can close the selection bar, and the rows move up under the pointer: the
+    // second one then lands on another row, but the user means the first.
+    if ev.click_count() >= 2
+        && let Some(first) = app.files.clicked.take().and_then(|first| app.tab().row_of(&first))
+    {
+        app.set_cursor(first, cx);
+        return app.open_cursor(cx);
+    }
+    app.files.clicked = None;
     let Some(row) = current_row(app, row, path) else { return };
     let modifiers = ev.modifiers();
     if modifiers.shift {
@@ -254,9 +261,7 @@ fn on_entry_click(app: &mut FmApp, row: usize, path: &PathBuf, ev: &ClickEvent, 
     } else {
         app.clear_selection(cx);
         app.set_cursor(row, cx);
-        if ev.click_count() >= 2 && again {
-            app.open_cursor(cx);
-        }
+        app.files.clicked = Some(path.clone());
     }
 }
 

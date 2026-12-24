@@ -185,6 +185,8 @@ fn foreign_owner(path: &Path) -> Option<String> {
         let name = fields.next()?;
         (fields.nth(1)?.parse() == Ok(uid)).then(|| name.to_string())
     })
+    // The owner a user namespace shows for everybody it does not know.
+    .filter(|name| name != "nobody")
 }
 
 /// Read a directory (blocking — call it from the background executor). `found` is set to the
