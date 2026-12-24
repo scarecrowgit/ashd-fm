@@ -397,7 +397,8 @@ mod tests {
     #[test]
     #[ignore = "needs ASHD_FM_SPACE_DIR"]
     fn same_as_du() {
-        let dir = PathBuf::from(std::env::var_os("ASHD_FM_SPACE_DIR").expect("ASHD_FM_SPACE_DIR"));
+        // Resolved: given a symlink, `du` measures the link, and the view the folder behind it.
+        let dir = fs::canonicalize(std::env::var_os("ASHD_FM_SPACE_DIR").expect("ASHD_FM_SPACE_DIR")).unwrap();
         let scan = scan(&dir, &Progress::default()).unwrap().unwrap();
         assert_eq!(Some(scan.total), du(&dir));
         eprintln!("{} bytes in {}", scan.total, dir.display());
