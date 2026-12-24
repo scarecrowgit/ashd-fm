@@ -884,7 +884,7 @@ impl Render for FmApp {
                     .child(toolbar::render(self, window, cx))
                     .child(file_view::render(self, window, cx)),
             )
-            .when_some(columns.pane, |d, width| d.child(preview::render(self, width, cx)))
+            .when_some(columns.pane, |d, width| d.child(preview::render(self, width, window, cx)))
             // space.rs: covers everything but the footer.
             .relative()
             .children(space::render(self, window, cx));

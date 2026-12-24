@@ -21,8 +21,8 @@ use std::{
 };
 
 use gpui::{
-    Animation, AnimationExt, AnyElement, ClickEvent, Context, Div, Font, FontFeatures, FontStyle, FontWeight,
-    HighlightStyle, ObjectFit, SharedString, StyledText, Window, div, img, prelude::*, px, uniform_list,
+    Animation, AnimationExt, AnyElement, App, ClickEvent, Context, Div, Font, FontFeatures, FontStyle, FontWeight,
+    HighlightStyle, ObjectFit, SharedString, StyledText, TextRun, Window, div, font, img, prelude::*, px, uniform_list,
 };
 
 use crate::{
@@ -208,7 +208,7 @@ pub fn extract_here(app: &mut FmApp, archive: PathBuf, cx: &mut Context<FmApp>) 
 
 // ── render ───────────────────────────────────────────────────────────────────
 
-pub fn render(app: &mut FmApp, pane_width: f32, cx: &mut Context<FmApp>) -> AnyElement {
+pub fn render(app: &mut FmApp, pane_width: f32, window: &Window, cx: &mut Context<FmApp>) -> AnyElement {
     let t = theme(cx).clone();
     let pane = div()
         .id("preview-pane")
@@ -267,7 +267,7 @@ pub fn render(app: &mut FmApp, pane_width: f32, cx: &mut Context<FmApp>) -> AnyE
     pane.child(header(entry.file_type.icon(), entry.name.clone(), data.meta.clone(), &t, cx))
         .child(body)
         // A file chooser only looks: its buttons are in the bar below.
-        .when(app.picker.is_none(), |pane| pane.child(actions(app, &data, cx)))
+        .when(app.picker.is_none(), |pane| pane.child(actions(app, &data, pane_width, window, cx)))
         .into_any_element()
 }
 
@@ -300,15 +300,41 @@ pub fn heading(text: SharedString, t: &Theme) -> Div {
         .child(text)
 }
 
-fn actions(app: &FmApp, data: &PreviewData, cx: &mut Context<FmApp>) -> Div {
+/// Whether small buttons that say `first` and `second` have room beside the "…" button in a pane
+/// `width` wide. A label is never cut.
+fn fits(first: &str, second: &str, width: f32, window: &Window, cx: &App) -> bool {
+    let font = Font { weight: FontWeight::MEDIUM, ..font(theme(cx).font_sans.clone()) };
+    let label = |text: &str| {
+        let run = TextRun {
+            len: text.len(),
+            font: font.clone(),
+            color: theme(cx).fg,
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        f32::from(window.text_system().shape_line(text.to_string().into(), px(theme::TEXT_SMALL), &[run], None).width)
+    };
+    room_for(label(first), label(second), width)
+}
+
+fn room_for(first: f32, second: f32, width: f32) -> bool {
+    // Padding and border of a small button; the gaps between the three; "…"; the pane's hairline.
+    const FRAME: f32 = 2. * (12. + 1.);
+    first + second + 2. * FRAME + 2. * 8. + 34. + 1. <= width - 2. * PAD
+}
+
+fn actions(app: &FmApp, data: &PreviewData, width: f32, window: &Window, cx: &mut Context<FmApp>) -> Div {
     let entry = data.entry.clone();
     let action = quicklook::primary_label(app, &entry);
     let busy = app.preview.extracting.as_deref() == Some(entry.path.as_path());
-    let primary = button_small("preview-open", if busy { "Extracting".into() } else { action }, ButtonKind::Secondary, cx)
-        // Programs can have long names.
-        .flex_shrink()
-        .min_w_0()
-        .truncate();
+    let action = match busy {
+        true => "Extracting".into(),
+        // The menu still names the program.
+        false if !fits(&action, "Quick Look", width, window, cx) => "Open".into(),
+        false => action,
+    };
+    let primary = button_small("preview-open", action, ButtonKind::Secondary, cx);
     let primary = if busy {
         primary.opacity(0.6).cursor_default()
     } else {
@@ -327,14 +353,14 @@ fn actions(app: &FmApp, data: &PreviewData, cx: &mut Context<FmApp>) -> Div {
             button_small("preview-look", "Quick Look", ButtonKind::Secondary, cx)
                 .on_click(|_, window, cx| window.dispatch_action(Box::new(ToggleQuickLook), cx)),
         )
-        .child(div().flex_1())
-        .child(
-            ui::icon_button("preview-more", Icon::More, cx)
-                .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
+        .child(div().flex_1().flex().justify_end().child(
+            ui::icon_button("preview-more", Icon::More, cx).on_click(cx.listener(
+                move |this, ev: &ClickEvent, window, cx| {
                     let target = MenuTarget::Entry(entry.path.clone());
                     overlays::open_context_menu(this, target, ev.position(), window, cx)
-                })),
-        )
+                },
+            )),
+        ))
 }
 
 // ── bodies ───────────────────────────────────────────────────────────────────
@@ -635,4 +661,17 @@ fn repository(git: &FolderGit, t: &Theme, cx: &Context<FmApp>) -> Div {
         .children(git.commits.iter().map(commit))
         .children(git.modified.iter().take(MODIFIED_ROWS).map(modified))
         .when(more > 0, |d| d.child(row().child(small(format!("and {}", count(more, "more file")), cx))))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_long_label_gives_way() {
+        // Widths of "Open in Image Viewer", "Open" and "Quick Look" at 13 px.
+        assert!(room_for(133., 69., 348.));
+        assert!(!room_for(133., 69., 300.));
+        assert!(room_for(33., 69., 300.));
+    }
 }
