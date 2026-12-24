@@ -17,6 +17,7 @@ use gpui::{
 use super::keep_focus;
 use crate::{
     app::FmApp,
+    file_view::dnd::{Spot, Target},
     fs_model::{self, natural_cmp},
     icons::icon,
     text_input::{TextInput, TextInputEvent},
@@ -474,7 +475,8 @@ pub(super) fn title(app: &FmApp, cx: &mut Context<FmApp>) -> AnyElement {
     let line = match (above, app.cwd().parent().filter(|_| !app.in_tag_view())) {
         (Some(text), Some(parent)) => {
             let strong = t.fg_strong;
-            let button = crate::file_view::as_drop_target(app, div().id("folder-above"), parent.to_path_buf(), cx);
+            let target = Target::folder(Spot::Above, parent);
+            let button = crate::file_view::as_drop_target(app, div().id("folder-above"), target, cx);
             line.child(
                 button
                     .min_w_0()

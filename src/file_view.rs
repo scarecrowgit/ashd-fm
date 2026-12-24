@@ -12,10 +12,10 @@ mod marquee;
 mod rename;
 mod states;
 
-use std::{cell::Cell, collections::HashMap, ops::Range, path::PathBuf, rc::Rc, sync::Arc};
+use std::{cell::Cell, collections::{HashMap, HashSet}, ops::Range, path::PathBuf, rc::Rc, sync::Arc};
 
 use gpui::{
-    AnyElement, App, ClickEvent, Context, Div, DragMoveEvent, Entity, Focusable, FontWeight, HighlightStyle, Hsla, MouseButton, SharedString,
+    AnyElement, App, ClickEvent, Context, Div, Entity, Focusable, FontWeight, HighlightStyle, Hsla, MouseButton, SharedString,
     MouseDownEvent, ObjectFit, Pixels, Point, ScrollStrategy, Stateful, StyledText, Subscription,
     UniformListScrollHandle, Window, canvas, div, img, prelude::*, px, uniform_list,
 };
@@ -31,7 +31,7 @@ use crate::{
     ui::{self, ButtonKind},
 };
 
-use dnd::{DragGhost, DragPayload, DropState};
+use dnd::{DragGhost, DragPayload, DropState, Spot, Target};
 use rename::RenameState;
 
 // ── metrics ───────────────────────────────────────────────────────────────────
@@ -80,7 +80,7 @@ pub struct FileViewState {
     rename: Option<RenameState>,
     /// The entry of the last plain click: what a double click opens.
     clicked: Option<PathBuf>,
-    drop: DropState,
+    pub drop: DropState,
     marquee: marquee::MarqueeState,
     _subscriptions: Vec<Subscription>,
 }
@@ -126,7 +126,7 @@ pub fn cancel(app: &mut FmApp, window: &mut Window, cx: &mut Context<FmApp>) -> 
     }
     if cx.has_active_drag() {
         cx.stop_active_drag(window);
-        app.files.drop.set(None);
+        app.files.drop.clear();
         cx.notify();
         return true;
     }
@@ -144,12 +144,9 @@ struct Frame {
     t: Theme,
     /// The multi-selection as a drag payload (shared by every selected row).
     selection: Option<Arc<Vec<PathBuf>>>,
-    /// A folder is in the multi-selection.
-    selected_folders: bool,
-    /// Folder under an active drag.
-    drop_target: Option<PathBuf>,
-    drop_generation: usize,
-    drop_name: dnd::DropName,
+    /// The folders in the multi-selection.
+    selected_folders: Arc<HashSet<PathBuf>>,
+    dragging: bool,
     renaming: Option<PathBuf>,
     /// Tag names per tagged path (built once per frame, see `sidebar::tag_map`).
     tags: HashMap<PathBuf, Vec<SharedString>>,
@@ -168,10 +165,13 @@ impl Frame {
         Frame {
             t: theme(cx).clone(),
             selection: (!tab.selected.is_empty()).then(|| Arc::new(tab.targets())),
-            selected_folders: tab.selected_files_size().is_none(),
-            drop_target: app.files.drop.target.clone().filter(|_| cx.has_active_drag()),
-            drop_generation: app.files.drop.generation,
-            drop_name: app.files.drop.name.clone(),
+            selected_folders: if tab.selected.is_empty() {
+                Arc::default()
+            } else {
+                let selected = tab.visible_entries().filter(|e| e.is_dir && tab.is_selected(&e.path));
+                Arc::new(selected.map(|e| e.path.clone()).collect())
+            },
+            dragging: cx.has_active_drag(),
             renaming: app.files.rename.as_ref().map(|r| r.path.clone()),
             tags: crate::sidebar::tag_map(app),
             tag_view: app.in_tag_view(),
@@ -204,7 +204,7 @@ impl Look {
             selected: tab.is_selected(&entry.path),
             cut,
             renaming,
-            drop_target: f.drop_target.as_deref() == Some(entry.path.as_path()),
+            drop_target: f.dragging && entry.is_dir && app.files.drop.is_lit(&Target::folder(Spot::Row, &entry.path)),
             opacity: match (renaming, cut, entry.hidden) {
                 (true, ..) => 1.,
                 (_, true, _) => 0.5,
@@ -266,14 +266,13 @@ fn on_entry_click(app: &mut FmApp, row: usize, path: &PathBuf, ev: &ClickEvent, 
     }
     let clicked = app.files.clicked.take();
     let Some(row) = current_row(app, row, path) else { return };
-    let modifiers = ev.modifiers();
     if modifiers.shift {
         let anchor = app.tab().anchor.unwrap_or(app.tab().cursor);
         app.select_range(anchor, row, cx);
         app.set_cursor(row, cx);
         app.tab_mut().anchor = Some(anchor);
-        app.tab_mut().select_clicked(clicked.as_deref(), row);
     } else if modifiers.control || modifiers.platform {
+        app.tab_mut().select_clicked(clicked.as_deref(), row);
         app.toggle_selected(row, cx);
         app.set_cursor(row, cx);
         app.tab_mut().anchor = Some(row);
@@ -318,22 +317,12 @@ fn wire(el: Stateful<Div>, row: usize, entry: &Entry, cx: &mut Context<FmApp>) -
     if !entry.is_dir {
         return el;
     }
-    el.on_drag_move(cx.listener({
-        let path = path.clone();
-        move |this, ev: &DragMoveEvent<DragPayload>, _, cx| {
-            let inside = ev.bounds.contains(&ev.event.position);
-            let droppable = inside && dnd::can_drop(&ev.drag(cx).paths, &path);
-            dnd::hover(this, &path, inside, droppable, cx);
-        }
-    }))
-    .on_drop(cx.listener(move |this, payload: &DragPayload, window, cx| {
-        dnd::drop_into(this, payload, path.clone(), window, cx);
-    }))
+    dnd::offers(el, Target::folder(Spot::Row, path), cx)
 }
 
 /// The part of a row/tile that starts a file drag (list: icon + name, grid: whole tile).
 /// Presses elsewhere start a rubber-band selection instead.
-fn drag_handle(el: Stateful<Div>, entry: &Entry, look: &Look, f: &Frame, cx: &mut Context<FmApp>) -> Stateful<Div> {
+fn drag_handle(app: &FmApp, el: Stateful<Div>, entry: &Entry, look: &Look, f: &Frame, cx: &mut Context<FmApp>) -> Stateful<Div> {
     if look.renaming {
         return el; // dragging inside the field selects text
     }
@@ -342,39 +331,29 @@ fn drag_handle(el: Stateful<Div>, entry: &Entry, look: &Look, f: &Frame, cx: &mu
             Some(selection) if look.selected => selection.clone(),
             _ => Arc::new(vec![entry.path.clone()]),
         },
-        folders: if look.selected { f.selected_folders } else { entry.is_dir },
+        folders: match look.selected {
+            true => f.selected_folders.clone(),
+            false => Arc::new(entry.is_dir.then(|| entry.path.clone()).into_iter().collect()),
+        },
         icon: entry_icon(entry),
         image: has_thumbnail(entry).then(|| entry.path.clone()),
         thumb: Default::default(),
     };
-    let target = f.drop_name.clone();
+    let lit = app.files.drop.shared();
     el.on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, _| this.files.marquee.press_on_handle = true))
         .on_drag(payload, move |payload: &DragPayload, offset, window, cx| {
             dnd::load_thumbnail(payload, window.scale_factor(), cx);
-            cx.new(|_| DragGhost::new(payload, target.clone(), offset))
+            cx.new(|_| DragGhost::new(payload, lit.clone(), offset))
         })
 }
 
 /// Make any element outside the file area a drop target for dragged files: dropping moves
-/// (ctrl: copies, alt: links) them into `path`; hovering 600 ms springs the folder open.
+/// (ctrl: copies, alt: links) them into `path`; a sidebar folder springs open after 600 ms.
 /// Used by the folder above in the header and by sidebar places.
-pub fn as_drop_target(app: &FmApp, el: Stateful<Div>, path: PathBuf, cx: &mut Context<FmApp>) -> Stateful<Div> {
-    let t = theme(cx).clone();
-    let is_target = app.files.drop.target.as_deref() == Some(path.as_path());
-    let generation = app.files.drop.generation;
-    el.relative()
-        .when(is_target, |d| d.child(dnd::outline(&t, generation, 0.)))
-        .on_drag_move(cx.listener({
-            let path = path.clone();
-            move |this, ev: &DragMoveEvent<DragPayload>, _, cx| {
-                let inside = ev.bounds.contains(&ev.event.position);
-                let droppable = inside && dnd::can_drop(&ev.drag(cx).paths, &path);
-                dnd::hover(this, &path, inside, droppable, cx);
-            }
-        }))
-        .on_drop(cx.listener(move |this, payload: &DragPayload, window, cx| {
-            dnd::drop_into(this, payload, path.clone(), window, cx);
-        }))
+pub fn as_drop_target(app: &FmApp, el: Stateful<Div>, target: Target, cx: &mut Context<FmApp>) -> Stateful<Div> {
+    let rim = dnd::is_lit(app, &target, cx)
+        .then(|| dnd::outline(theme(cx), target.spot, app.files.drop.generation, 0.));
+    dnd::offers(el.relative().children(rim), target, cx)
 }
 
 // ── list view ─────────────────────────────────────────────────────────────────
@@ -478,6 +457,7 @@ fn list_row(app: &FmApp, row: usize, entry: &Entry, f: &Frame, cx: &mut Context<
             .child(
                 // Shrinks to the name, so the rest of the row is free for rubber-band selection.
                 drag_handle(
+                    app,
                     div()
                         .id(("name", row))
                         .min_w_0()
@@ -534,7 +514,7 @@ fn list_row(app: &FmApp, row: usize, entry: &Entry, f: &Frame, cx: &mut Context<
                 ui::num(status.letter(), cx)
                     .id(("git", row))
                     .text_color(status.color(t))
-                    .tooltip(move |_, cx| cx.new(|_| ui::TextTip(status.word().into())).into()),
+                    .when(!f.dragging, |d| d.tooltip(move |_, cx| cx.new(|_| ui::TextTip(status.word().into())).into())),
             )
         }))
         .child(
@@ -557,7 +537,7 @@ fn list_row(app: &FmApp, row: usize, entry: &Entry, f: &Frame, cx: &mut Context<
         })
         .when(ticked, |d| d.child(ui::tick(cx)))
         .when(look.renaming, |d| d.children(rename::row_note(app, PAD_L + COL_ICON + COL_GAP, cx)))
-        .when(look.drop_target, |d| d.child(dnd::outline(t, f.drop_generation, 0.)));
+        .when(look.drop_target, |d| d.child(dnd::outline(t, Spot::Row, app.files.drop.generation, 0.)));
     wire(el, row, entry, cx).into_any_element()
 }
 
@@ -660,8 +640,8 @@ fn grid_tile(app: &FmApp, row: usize, entry: &Entry, f: &Frame, cx: &mut Context
                 .child(div().min_w_0().truncate().when(look.cut, |d| d.italic()).child(entry.name.clone())),
         )
     };
-    let el = el.when(look.drop_target, |d| d.child(dnd::outline(t, f.drop_generation, 8.)));
-    let el = drag_handle(el, entry, &look, f, cx);
+    let el = el.when(look.drop_target, |d| d.child(dnd::outline(t, Spot::Row, app.files.drop.generation, 8.)));
+    let el = drag_handle(app, el, entry, &look, f, cx);
     wire(el, row, entry, cx).into_any_element()
 }
 
@@ -805,6 +785,7 @@ pub fn render(app: &mut FmApp, window: &mut Window, cx: &mut Context<FmApp>) -> 
     if !matches!(body, Body::Grid) {
         app.files.grid_seen = None;
     }
+    let here = Target::folder(Spot::Files, app.cwd());
     let show_header = matches!(body, Body::List);
     // A tag view has no folder to create in, paste into or drop onto; among the results of a
     // search it would not be clear which one is meant.
@@ -845,7 +826,7 @@ pub fn render(app: &mut FmApp, window: &mut Window, cx: &mut Context<FmApp>) -> 
             }),
         )
         // Empty space: click clears the selection, right-click opens the folder menu,
-        // a drop lands in the current folder (after a spring-open).
+        // a drop lands in the folder that is shown.
         .on_click(cx.listener(|this, _, window, cx| {
             this.focus_list(window);
             if !std::mem::take(&mut this.files.marquee.suppress_click) {
@@ -860,14 +841,12 @@ pub fn render(app: &mut FmApp, window: &mut Window, cx: &mut Context<FmApp>) -> 
                     overlays::open_context_menu(this, MenuTarget::Empty, ev.position, window, cx);
                 }),
             )
-            .on_drop(cx.listener(|this, payload: &DragPayload, window, cx| {
-                let dest = this.cwd().to_path_buf();
-                dnd::drop_into(this, payload, dest, window, cx);
-            }))
+            .map(|d| dnd::offers(d, here.clone(), cx))
         })
         .when(show_selection_bar, |d| d.child(selection_bar(app, cx)))
         .when(show_header, |d| d.child(list_header(app, cx)))
         .child(div().flex_1().min_h_0().child(body))
         .children(marquee::overlay(app, window, cx))
+        .children(dnd::is_lit(app, &here, cx).then(|| dnd::outline(theme(cx), here.spot, app.files.drop.generation, 0.)))
         .into_any_element()
 }

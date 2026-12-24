@@ -15,13 +15,19 @@ NixOS, no global Rust: everything runs through the shell.
 `vendor/xattr` + `[patch.crates-io]` exist only to fix a libc incompatibility in a gpui
 dependency — leave them alone.
 
-`vendor/gpui` is gpui 0.2.2 with two changes, each marked `ashd-fm patch`. The first: text in a
-shrinking flex item gets its ellipsis (`src/elements/text.rs`). The second:
+`vendor/gpui` is gpui 0.2.2 with three changes, each marked `ashd-fm patch`. The first: text in a
+shrinking flex item gets its ellipsis (`src/elements/text.rs`). The second: the text colour of a
+`.hover(..)` style reaches the text (`src/elements/div.rs`; the element needs an id). The third:
 `Window::start_external_drag(&[PathBuf])` (+ `is_external_drag_active`) hands the pointer drag
 in progress to the Wayland compositor as a `text/uri-list` drag source (Copy action), so
 files can be dropped into other applications. `file_view/dnd.rs::drag_move_window` calls it
 when an in-app drag reaches the window edge. A drag of ours that re-enters our own window is
 ignored by the data-device handler (no drop onto ourselves). X11 / other platforms: no-op.
+
+Drops inside the window follow one rule (`file_view/dnd.rs`): the topmost target under the pointer
+is lit if the drop would do something there, and a release does what is lit, or nothing. A target
+only offers itself (`file_view::as_drop_target` or `dnd::offers`); never give it an `on_drop` for
+files of its own. Nothing may appear, vanish or move under the pointer because a drag began.
 
 ## One root view, one file per region
 

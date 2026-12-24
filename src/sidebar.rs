@@ -29,6 +29,7 @@ use gpui::{
 use crate::{
     actions::TogglePin,
     app::FmApp,
+    file_view::dnd::{DropAction, Spot, Target},
     fs_model,
     icons::{Icon, icon},
     mount_table::{self, MountEntry},
@@ -45,6 +46,9 @@ const DEVICE_REFRESH: Duration = Duration::from_secs(5);
 const ITEM_H: f32 = 34.;
 /// Left and right padding of rows and headers.
 const PAD: f32 = 20.;
+/// Folders dropped this far above "Pinned" are pinned too.
+const PIN_REACH: f32 = 12.;
+const PINS: Target = Target { spot: Spot::Pins, action: DropAction::Pin };
 
 #[derive(Clone)]
 struct Place {
@@ -758,13 +762,9 @@ fn device(ix: usize, m: &Mount, active: bool, t: &Theme, cx: &mut Context<FmApp>
 
 /// Left click navigates, middle click opens a new tab.
 /// Dragged files can be dropped on it (except the trash, which is not a plain folder).
-fn with_navigation(app: &FmApp, el: Stateful<Div>, path: &Path, cx: &mut Context<FmApp>) -> Stateful<Div> {
+fn with_navigation(app: &FmApp, el: Stateful<Div>, spot: Spot, path: &Path, cx: &mut Context<FmApp>) -> Stateful<Div> {
     let (click_path, middle_path) = (path.to_path_buf(), path.to_path_buf());
-    let el = if path == crate::fs_model::trash_dir() {
-        el
-    } else {
-        crate::file_view::as_drop_target(app, el, path.to_path_buf(), cx)
-    };
+    let el = crate::file_view::as_drop_target(app, el, Target::folder(spot, path), cx);
     el.on_click(cx.listener(move |this, _, _, cx| this.navigate(click_path.clone(), cx))).on_mouse_down(
         MouseButton::Middle,
         cx.listener(move |this, _, _, cx| this.new_tab(Some(middle_path.clone()), cx)),
@@ -784,20 +784,8 @@ impl Render for PinGhost {
     }
 }
 
-/// Pins the folders among the dragged `payload` paths.
-fn pin_dropped(app: &mut FmApp, payload: &crate::file_view::dnd::DragPayload, cx: &mut Context<FmApp>) {
-    let dirs: Vec<PathBuf> = payload
-        .paths
-        .iter()
-        .filter(|path| match app.tab().entries.iter().find(|e| &e.path == *path) {
-            Some(entry) => entry.is_dir,
-            None => path.is_dir(),
-        })
-        .cloned()
-        .collect();
-    if dirs.is_empty() {
-        return crate::overlays::toast_error(app, "Only folders can be pinned", cx);
-    }
+/// Pins the folders `dirs`, dropped on "Pinned". Says so in a toast.
+pub fn pin_all(app: &mut FmApp, dirs: &[PathBuf], cx: &mut Context<FmApp>) {
     let added: Vec<&PathBuf> = dirs.iter().filter(|dir| pin(app, dir, cx)).collect();
     let text = match added.as_slice() {
         [] => return,
@@ -807,20 +795,27 @@ fn pin_dropped(app: &mut FmApp, payload: &crate::file_view::dnd::DragPayload, cx
     crate::overlays::toast(app, text, cx);
 }
 
-/// "pinned" header; folders dropped on it are pinned.
-fn pinned_header(t: &Theme, cx: &mut Context<FmApp>) -> AnyElement {
-    let hover_bg = t.surface;
-    group_header("pinned", cx)
-        .id("pinned-header")
-        .drag_over::<crate::file_view::dnd::DragPayload>(move |s, _, _, _| s.bg(hover_bg))
-        .on_drop(cx.listener(|this, payload: &crate::file_view::dnd::DragPayload, _, cx| pin_dropped(this, payload, cx)))
+/// "Pinned"; while folders that can be pinned are dragged it says "Drop to pin", in the same
+/// place and size, so that nothing below it moves.
+fn pinned_header(app: &FmApp, droppable: bool, t: &Theme, cx: &mut Context<FmApp>) -> AnyElement {
+    let text = if droppable { "drop to pin" } else { "pinned" };
+    let label = ui::label(text, cx).when(droppable, |d| d.text_color(t.fg));
+    // The gap above belongs to it: a label alone is hard to hit.
+    let target = div().absolute().top(px(-PIN_REACH)).bottom_0().left_0().right_0();
+    div()
+        .relative()
+        .flex_none()
+        .px(px(PAD))
+        .pb(px(6.))
+        .child(label)
+        .child(crate::file_view::as_drop_target(app, target.id("pinned-header"), PINS, cx).absolute())
         .into_any_element()
 }
 
-/// Drop zone shown while files are dragged: pins the folders dropped on it.
-fn pin_zone(t: &Theme, cx: &mut Context<FmApp>) -> AnyElement {
-    let (hover_bg, strong) = (t.surface_2, t.fg_strong);
-    div()
+/// Without pinned folders there is no such section to drop on: this row stands at the end of the
+/// sidebar while folders are dragged.
+fn pin_zone(app: &FmApp, t: &Theme, cx: &mut Context<FmApp>) -> AnyElement {
+    let zone = div()
         .id("pin-zone")
         .h(px(ITEM_H))
         .w_full()
@@ -829,10 +824,9 @@ fn pin_zone(t: &Theme, cx: &mut Context<FmApp>) -> AnyElement {
         .flex()
         .items_center()
         .gap(px(12.))
-        .text_color(t.fg_subtle)
-        .drag_over::<crate::file_view::dnd::DragPayload>(move |s, _, _, _| s.bg(hover_bg).text_color(strong))
-        .on_drop(cx.listener(|this, payload: &crate::file_view::dnd::DragPayload, _, cx| pin_dropped(this, payload, cx)))
-        .child(icon(Icon::Plus, 18.).text_color(t.fg_subtle))
+        .text_color(t.fg);
+    crate::file_view::as_drop_target(app, zone, PINS, cx)
+        .child(icon(Icon::Plus, 18.).text_color(t.fg_muted))
         .child(div().flex_1().min_w_0().truncate().child("Drop to pin"))
         .into_any_element()
 }
@@ -840,7 +834,8 @@ fn pin_zone(t: &Theme, cx: &mut Context<FmApp>) -> AnyElement {
 pub fn render(app: &mut FmApp, width: f32, cx: &mut Context<FmApp>) -> AnyElement {
     let t = theme(cx).clone();
     let cwd = app.cwd().to_path_buf();
-    // A context menu open over the sidebar hides the pinned items' path tooltips.
+    // A context menu open over the sidebar hides the pinned items' path tooltips, and so does a
+    // drag: after it another item may be under the pointer.
     let menu_open = crate::overlays::menu_open(app);
     let sb = &app.sidebar;
     let section = |children: Vec<AnyElement>| div().flex().flex_col().flex_none().children(children);
@@ -871,14 +866,15 @@ pub fn render(app: &mut FmApp, width: f32, cx: &mut Context<FmApp>) -> AnyElemen
             meta: place.meta.clone(),
             active: active_place == Some(ix),
         };
-        places.push(with_navigation(app, item(spec, &t, cx), &place.path, cx).into_any_element());
+        places.push(with_navigation(app, item(spec, &t, cx), Spot::Place, &place.path, cx).into_any_element());
     }
 
-    // Hidden while empty, except as a drop zone while files are being dragged.
+    // Hidden while empty.
     let dragging = cx.has_active_drag();
+    let droppable = dragging && app.files.drop.folders().any(|path| !sb.pinned.contains(path));
     let mut pinned: Vec<AnyElement> = Vec::new();
-    if !sb.pinned.is_empty() || dragging {
-        pinned.push(pinned_header(&t, cx));
+    if !sb.pinned.is_empty() {
+        pinned.push(pinned_header(app, droppable, &t, cx));
         for (ix, path) in sb.pinned.iter().enumerate() {
             let spec = ItemSpec {
                 key: format!("pinned-{ix}").into(),
@@ -890,7 +886,7 @@ pub fn render(app: &mut FmApp, width: f32, cx: &mut Context<FmApp>) -> AnyElemen
             let (menu_path, drag_path) = (path.clone(), path.clone());
             let (tip, label) = (SharedString::from(fs_model::display_path(path)), spec.name.clone());
             let over = t.surface_2;
-            let el = with_navigation(app, item(spec, &t, cx), path, cx)
+            let el = with_navigation(app, item(spec, &t, cx), Spot::Pinned, path, cx)
                 .on_mouse_down(
                     MouseButton::Right,
                     cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
@@ -908,19 +904,15 @@ pub fn render(app: &mut FmApp, width: f32, cx: &mut Context<FmApp>) -> AnyElemen
                 .on_drag(PinDrag(drag_path), move |_, _, _, cx| cx.new(|_| PinGhost(label.clone())))
                 .drag_over::<PinDrag>(move |s, _, _, _| s.bg(over))
                 .on_drop(cx.listener(move |this, drag: &PinDrag, _, cx| move_pin(this, &drag.0, ix, cx)))
-                .when(!menu_open, |el| el.tooltip(move |_, cx| cx.new(|_| ui::TextTip(tip.clone())).into()));
+                .when(!menu_open && !dragging, |el| el.tooltip(move |_, cx| cx.new(|_| ui::TextTip(tip.clone())).into()));
             pinned.push(el.into_any_element());
-        }
-        // After the pins, so that they stay where they were when the drag began.
-        if dragging {
-            pinned.push(pin_zone(&t, cx));
         }
     }
 
     let mut drives = vec![group_header("drives", cx).into_any_element()];
     for (ix, m) in sb.mounts.iter().enumerate().filter(|(_, m)| m.shown) {
         let el = device(ix, m, active_drive == Some(ix), &t, cx);
-        drives.push(with_navigation(app, el, &m.mount, cx).into_any_element());
+        drives.push(with_navigation(app, el, Spot::Drive, &m.mount, cx).into_any_element());
     }
 
     // The palette always, then any other names from the file alphabetically.
@@ -944,16 +936,10 @@ pub fn render(app: &mut FmApp, width: f32, cx: &mut Context<FmApp>) -> AnyElemen
             meta: (count > 0).then(|| count.to_string().into()),
             active: fs_model::tag_of(&cwd) == Some(name.as_ref()),
         };
-        let (over, drop_name) = (t.surface_2, name.clone());
+        let target = Target { spot: Spot::Tag, action: DropAction::Tag(name) };
         let (middle, click) = (location.clone(), location);
         // Click opens the tag view; files dropped on a tag get that tag (they are not moved).
-        let el = item(spec, &t, cx)
-            .drag_over::<crate::file_view::dnd::DragPayload>(move |s, _, _, _| s.bg(over))
-            .on_drop(cx.listener(move |this, payload: &crate::file_view::dnd::DragPayload, _, cx| {
-                for path in payload.paths.iter() {
-                    add_tag(this, path, &drop_name, cx);
-                }
-            }))
+        let el = crate::file_view::as_drop_target(app, item(spec, &t, cx), target, cx)
             .on_click(cx.listener(move |this, _, _, cx| this.navigate(click.clone(), cx)))
             .on_mouse_down(
                 MouseButton::Middle,
@@ -981,7 +967,8 @@ pub fn render(app: &mut FmApp, width: f32, cx: &mut Context<FmApp>) -> AnyElemen
                 .child(section(places))
                 .when(!pinned.is_empty(), |d| d.child(section(pinned)))
                 .child(section(drives))
-                .child(section(tags)),
+                .child(section(tags))
+                .when(droppable && sb.pinned.is_empty(), |d| d.child(pin_zone(app, &t, cx))),
         )
         .child(div().absolute().top_0().bottom_0().right_0().w(px(1.)).bg(t.line))
         .into_any_element()

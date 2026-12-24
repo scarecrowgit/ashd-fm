@@ -352,6 +352,7 @@ impl FmApp {
         tab.search = None;
         tab.pending_cursor = cursor_on;
         tab.pending_rename = false;
+        self.files.drop.dim();
         toolbar::on_directory_changed(self, cx);
         self.load_active(cx);
     }
@@ -562,7 +563,12 @@ impl FmApp {
                 }
                 tab.recompute(sort, show_hidden);
                 let rename = tab.pending_cursor.take().filter(|_| std::mem::take(&mut tab.pending_rename));
+                let failed = matches!(tab.load, LoadState::Error(_));
                 let (row, is_active) = (tab.cursor, this.tabs[this.active_tab].id == tab_id);
+                // A folder that cannot be read is no place to drop files.
+                if failed && is_active {
+                    this.files.drop.dim();
+                }
                 if is_active {
                     this.tab().scroll.scroll_to_item(row, ScrollStrategy::Center);
                     git::refresh(this, cx);
@@ -641,14 +647,14 @@ impl FmApp {
         }
         let row = row.min(tab.visible.len() - 1);
         tab.cursor = row;
+        // Shift extends from where the cursor is now.
+        tab.anchor = None;
         tab.scroll.scroll_to_item(row, ScrollStrategy::Top);
         self.selection_changed(cx);
         cx.notify();
     }
 
     pub fn move_cursor(&mut self, delta: isize, cx: &mut Context<Self>) {
-        // Shift extends from where the cursor is now.
-        tab.anchor = None;
         let cur = self.tab().cursor as isize;
         self.set_cursor((cur + delta).max(0) as usize, cx);
     }
@@ -745,6 +751,7 @@ impl FmApp {
         self.next_tab_id += 1;
         self.tabs.insert(self.active_tab + 1, Tab::new(id, path));
         self.active_tab += 1;
+        self.files.drop.dim();
         toolbar::on_directory_changed(self, cx);
         self.load_active(cx);
     }
@@ -763,6 +770,7 @@ impl FmApp {
     pub fn activate_tab(&mut self, ix: usize, cx: &mut Context<Self>) {
         if ix < self.tabs.len() {
             self.active_tab = ix;
+            self.files.drop.dim();
             toolbar::on_directory_changed(self, cx);
             self.load_active(cx);
         }
@@ -873,6 +881,16 @@ impl Render for FmApp {
         div()
             .id("fm-root")
             .on_drag_move(cx.listener(file_view::dnd::drag_move_window))
+            .on_drag_move(cx.listener(file_view::dnd::drag_move))
+            .on_drop(cx.listener(file_view::dnd::release))
+            // Whatever a drag that ended elsewhere has left.
+            .capture_any_mouse_down(cx.listener(|this, _, _, _| this.files.drop.clear()))
+            // The chip at the pointer says what the keys held make of a release.
+            .on_modifiers_changed(cx.listener(|_, _, window, cx| {
+                if cx.has_active_drag() {
+                    window.refresh()
+                }
+            }))
             .key_context(key_context)
             .track_focus(&self.focus)
             .relative()

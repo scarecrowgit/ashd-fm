@@ -67,7 +67,7 @@ impl TransferKind {
         }
     }
 
-    fn noun(self) -> &'static str {
+    pub fn noun(self) -> &'static str {
         match self {
             TransferKind::Copy => "Copy",
             TransferKind::Move => "Move",

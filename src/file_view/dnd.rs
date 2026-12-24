@@ -1,7 +1,13 @@
-//! Drag & drop (SPEC §6): the ghost chip, drop targets, spring-open.
+//! Drag & drop (SPEC §6): the chip at the pointer, drop targets, spring-open.
+//!
+//! One rule: with every move of the pointer the topmost target under it is lit, if the drop
+//! would do something there, and a release does what the lit target and the chip say. Nothing
+//! lit: a release does nothing. Targets [`offer`] themselves; the release is handled once, at the
+//! root of the window ([`release`]). Nothing under the pointer moves because of a drag.
 
 use std::{
     cell::RefCell,
+    collections::HashSet,
     path::{Path, PathBuf},
     rc::Rc,
     sync::{Arc, OnceLock},
@@ -9,29 +15,34 @@ use std::{
 };
 
 use gpui::{
-    Animation, AnimationExt, AnyElement, App, Context, DragMoveEvent, ExternalDragIcon, Hsla, Modifiers, Pixels,
-    Point, Rgba, SharedString, Window, div, prelude::*, px,
+    Animation, AnimationExt, AnyElement, App, Context, Div, DragMoveEvent, ExternalDragIcon, Hsla, Modifiers,
+    MouseMoveEvent, Pixels, Point, Rgba, SharedString, Stateful, Window, div, prelude::*, px,
 };
 use resvg::{tiny_skia, usvg};
 
 use crate::{
     app::FmApp,
     assets::Assets,
+    fs_model,
     icons::Icon,
     ops::{self, TransferKind},
+    sidebar,
     theme::{Theme, theme},
     ui::{alpha, keycap, tip},
 };
 
 /// A drag hovering a folder this long navigates into it.
 const SPRING_OPEN_MS: u64 = 600;
+/// After that other rows are under the pointer. They are no targets, and the folder that opened
+/// stays the one, until the pointer has moved this far: half a row.
+const HOLD: f32 = 18.;
 
 /// What is being dragged: the multi-selection, or the single dragged row.
 #[derive(Clone)]
 pub struct DragPayload {
     pub paths: Arc<Vec<PathBuf>>,
-    /// Whether a folder is among them (they are "items" then, not "files").
-    pub folders: bool,
+    /// The folders among them.
+    pub folders: Arc<HashSet<PathBuf>>,
     pub icon: Icon,
     /// The dragged row's image, if it gets a thumbnail (grid rules: an image of sane size).
     pub image: Option<PathBuf>,
@@ -81,22 +92,147 @@ fn decode_thumbnail(path: &Path, side: u32) -> Option<Thumb> {
     Some(Thumb { side, rgba })
 }
 
-#[derive(Default)]
-pub struct DropState {
-    /// Folder under the drag (drawn with the lit rim).
-    pub target: Option<PathBuf>,
-    /// Bumped whenever `target` changes; identifies the spring-open timer and its animation.
-    pub generation: usize,
-    /// Name of `target`, for the chip at the pointer: that is a view of its own.
-    pub name: DropName,
+/// What a release does.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DropAction {
+    /// Move, copy or link into this folder (see [`kind_for`]).
+    Into(PathBuf),
+    /// Pin the folders to the sidebar.
+    Pin,
+    /// Add this tag (its stored name).
+    Tag(SharedString),
 }
 
-pub type DropName = Rc<RefCell<Option<SharedString>>>;
+/// Where a target is: one folder can be a row, a place and a pinned folder at once.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Spot {
+    /// A folder in the list or the grid.
+    Row,
+    /// The rest of the file area: the folder that is shown.
+    Files,
+    /// The folder above, in the header.
+    Above,
+    Place,
+    Pinned,
+    Drive,
+    /// "Pinned" in the sidebar.
+    Pins,
+    Tag,
+}
+
+impl Spot {
+    /// Holding a drag here opens the folder. Not in the header: it changes with the folder, and
+    /// another one would be under the pointer.
+    fn springs_open(self) -> bool {
+        matches!(self, Spot::Row | Spot::Place | Spot::Pinned | Spot::Drive)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Target {
+    pub spot: Spot,
+    pub action: DropAction,
+}
+
+impl Target {
+    pub fn folder(spot: Spot, path: impl Into<PathBuf>) -> Self {
+        Target { spot, action: DropAction::Into(path.into()) }
+    }
+}
+
+/// The lit target, and those of the dragged paths that it would act on.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Lit {
+    pub target: Target,
+    paths: Vec<PathBuf>,
+    /// A folder is among `paths`.
+    folders: bool,
+}
+
+/// The lit target, for the chip at the pointer: that is a view of its own.
+pub type SharedLit = Rc<RefCell<Option<Lit>>>;
+
+#[derive(Default)]
+pub struct DropState {
+    /// What is dragged, from the first move on.
+    payload: Option<DragPayload>,
+    lit: SharedLit,
+    /// What was lit before the current move of the pointer.
+    before: Option<Target>,
+    /// A target has answered to the current move: those behind it are not asked.
+    answered: bool,
+    /// Where the pointer is.
+    at: Point<Pixels>,
+    /// Where it was when a folder opened under it.
+    held: Option<Point<Pixels>>,
+    /// Changes with the lit target; identifies the spring-open timer and its animation.
+    pub generation: usize,
+}
 
 impl DropState {
-    pub fn set(&mut self, target: Option<PathBuf>) {
-        *self.name.borrow_mut() = target.as_deref().map(|path| crate::fs_model::short_name(path).into());
-        self.target = target;
+    /// No drag, nothing lit.
+    pub fn clear(&mut self) {
+        self.payload = None;
+        self.dim();
+    }
+
+    /// Nothing is lit until the pointer moves again.
+    pub fn dim(&mut self) {
+        *self.lit.borrow_mut() = None;
+        self.before = None;
+        self.answered = false;
+        self.held = None;
+        self.generation += 1;
+    }
+
+    pub fn shared(&self) -> SharedLit {
+        self.lit.clone()
+    }
+
+    pub fn is_lit(&self, target: &Target) -> bool {
+        self.lit.borrow().as_ref().is_some_and(|lit| lit.target == *target)
+    }
+
+    /// The dragged folders, for "Drop to pin".
+    pub fn folders(&self) -> impl Iterator<Item = &PathBuf> {
+        self.payload.iter().flat_map(|payload| payload.folders.iter())
+    }
+
+    /// The pointer has moved to `at`: the targets under it are asked anew.
+    fn moved(&mut self, at: Point<Pixels>) {
+        self.at = at;
+        if let Some(held) = self.held {
+            let off = at - held;
+            if f32::from(off.x).abs() < HOLD && f32::from(off.y).abs() < HOLD {
+                self.answered = true;
+                return;
+            }
+            self.held = None;
+        }
+        self.before = self.lit.borrow_mut().take().map(|lit| lit.target);
+        self.answered = false;
+    }
+
+    /// The answer of the topmost target under the pointer: it lights up if the drop would act on
+    /// `paths` there, and stays dark if there are none. True if another target is lit now.
+    fn answer(&mut self, target: Target, paths: Vec<PathBuf>) -> bool {
+        if std::mem::replace(&mut self.answered, true) || paths.is_empty() {
+            return false;
+        }
+        let folders = self.payload.as_ref().is_some_and(|payload| paths.iter().any(|p| payload.folders.contains(p)));
+        let changed = self.before.as_ref() != Some(&target);
+        *self.lit.borrow_mut() = Some(Lit { target, paths, folders });
+        if changed {
+            self.generation += 1;
+        }
+        changed
+    }
+
+    /// The folder `path` has opened with the pointer at `at`. From a row the file area takes over.
+    fn opened(&mut self, lit: Lit, path: &Path, at: Point<Pixels>) {
+        let spot = if lit.target.spot == Spot::Row { Spot::Files } else { lit.target.spot };
+        *self.lit.borrow_mut() = Some(Lit { target: Target::folder(spot, path), ..lit });
+        self.held = (spot == Spot::Files).then_some(at);
         self.generation += 1;
     }
 }
@@ -112,26 +248,53 @@ pub fn kind_for(modifiers: Modifiers) -> TransferKind {
     }
 }
 
-/// A path can never be dropped onto itself or into its own descendant.
-pub fn can_drop(sources: &[PathBuf], dest: &Path) -> bool {
-    !sources.is_empty() && sources.iter().all(|src| !dest.starts_with(src))
+/// Those of `sources` that a drop into `dest` would bring there: not what is in it already.
+/// Nothing can go into itself or its own descendant (then all stay), and the trash is no plain
+/// folder.
+fn paths_into(sources: &[PathBuf], dest: &Path) -> Vec<PathBuf> {
+    let trash = fs_model::trash_dir();
+    let is_trash = trash.parent().is_some_and(|trash| dest.starts_with(trash));
+    if is_trash || fs_model::tag_of(dest).is_some() || sources.iter().any(|src| dest.starts_with(src)) {
+        return Vec::new();
+    }
+    sources.iter().filter(|src| src.parent() != Some(dest)).cloned().collect()
 }
 
-/// The chip that follows the pointer: `Move  4 files to packages  [Ctrl] copy`.
+/// What a release says it does: verb, on what, where to.
+fn words(lit: &Lit, kind: TransferKind) -> (&'static str, String, String) {
+    let noun = match lit.target.action {
+        DropAction::Pin => "folder",
+        _ if lit.folders => "item",
+        _ => "file",
+    };
+    let what = describe(&lit.paths, noun);
+    match &lit.target.action {
+        DropAction::Into(dest) => (kind.noun(), what, format!("\u{a0}to {}", fs_model::short_name(dest))),
+        DropAction::Pin => ("Pin", what, String::new()),
+        DropAction::Tag(tag) => ("Tag", what, format!("\u{a0}{}", fs_model::tag_label(tag))),
+    }
+}
+
+fn describe(paths: &[PathBuf], noun: &str) -> String {
+    match paths {
+        [one] => ops::name_of(one),
+        many => ops::plural(many.len() as u64, noun),
+    }
+}
+
+/// The chip that follows the pointer: `Move  4 files to packages  [Ctrl] copy`, or only what is
+/// dragged where a release does nothing.
 pub struct DragGhost {
     label: SharedString,
-    target: DropName,
+    lit: SharedLit,
     /// Pointer position inside the dragged row; the chip is drawn next to the pointer.
     offset: Point<Pixels>,
 }
 
 impl DragGhost {
-    pub fn new(payload: &DragPayload, target: DropName, offset: Point<Pixels>) -> Self {
-        let label = match payload.paths.as_slice() {
-            [one] => ops::name_of(one),
-            many => ops::plural(many.len() as u64, if payload.folders { "item" } else { "file" }),
-        };
-        DragGhost { label: label.into(), target, offset }
+    pub fn new(payload: &DragPayload, lit: SharedLit, offset: Point<Pixels>) -> Self {
+        let noun = if payload.folders.is_empty() { "file" } else { "item" };
+        DragGhost { label: describe(&payload.paths, noun).into(), lit, offset }
     }
 }
 
@@ -139,56 +302,102 @@ impl Render for DragGhost {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = theme(cx);
         let kind = kind_for(window.modifiers());
-        let verb = match kind {
-            TransferKind::Copy => "Copy",
-            TransferKind::Link => "Link",
-            TransferKind::Move => "Move",
+        let lit = self.lit.borrow();
+        let words = lit.as_ref().map(|lit| words(lit, kind));
+        let moves = kind == TransferKind::Move
+            && lit.as_ref().is_some_and(|lit| matches!(lit.target.action, DropAction::Into(_)));
+        let (verb, what, place) = match words {
+            Some((verb, what, place)) => (Some(verb), what.into(), place),
+            None => (None, self.label.clone(), String::new()),
         };
-        let target = self.target.borrow().clone();
         div().pl(self.offset.x + px(14.)).pt(self.offset.y + px(8.)).child(
             tip(cx)
-                .child(div().font_family(t.font_mono.clone()).child(verb))
+                .when_some(verb, |d, verb| d.child(div().font_family(t.font_mono.clone()).child(verb)))
                 .child(
                     div()
                         .flex()
-                        .child(div().max_w(px(240.)).truncate().child(self.label.clone()))
-                        .when_some(target, |d, name| {
-                            d.child(div().max_w(px(240.)).truncate().child(format!("\u{a0}to {name}")))
-                        }),
+                        .child(div().max_w(px(240.)).truncate().child(what))
+                        .when(!place.is_empty(), |d| d.child(div().max_w(px(240.)).truncate().child(place))),
                 )
-                .when(kind == TransferKind::Move, |d| {
-                    d.child(keycap("Ctrl", cx)).child(div().text_color(t.fg_subtle).child("copy"))
-                }),
+                .when(moves, |d| d.child(keycap("Ctrl", cx)).child(div().text_color(t.fg_subtle).child("copy"))),
         )
     }
 }
 
-/// A drag moved; `inside` says whether the pointer is over the folder `path`.
-pub fn hover(app: &mut FmApp, path: &Path, inside: bool, droppable: bool, cx: &mut Context<FmApp>) {
-    let is_target = app.files.drop.target.as_deref() == Some(path);
-    if inside && droppable {
-        if is_target {
-            return;
+/// `target` is lit, and a drag is going on.
+pub fn is_lit(app: &FmApp, target: &Target, cx: &App) -> bool {
+    cx.has_active_drag() && app.files.drop.is_lit(target)
+}
+
+/// Makes `el` offer `target` to a drag over it. What it looks like when lit is up to the caller
+/// (see [`is_lit`] and [`outline`]).
+pub fn offers(el: Stateful<Div>, target: Target, cx: &mut Context<FmApp>) -> Stateful<Div> {
+    el.on_mouse_move(cx.listener(move |app, _: &MouseMoveEvent, _, cx| offer(app, &target, cx)))
+}
+
+/// Every move of a drag comes here first (at the root of the window, before any target).
+pub fn drag_move(app: &mut FmApp, ev: &DragMoveEvent<DragPayload>, _: &mut Window, cx: &mut Context<FmApp>) {
+    let drop = &mut app.files.drop;
+    drop.moved(ev.event.position);
+    if drop.payload.is_none() {
+        drop.payload = Some(ev.drag(cx).clone());
+    }
+    cx.notify();
+}
+
+/// The pointer is over `target`. The topmost one under it is asked first.
+fn offer(app: &mut FmApp, target: &Target, cx: &mut Context<FmApp>) {
+    let Some(payload) = app.files.drop.payload.clone().filter(|_| cx.has_active_drag()) else { return };
+    let paths = match &target.action {
+        DropAction::Into(dest) => paths_into(&payload.paths, dest),
+        DropAction::Pin => {
+            let pinnable = |path: &&PathBuf| payload.folders.contains(*path) && !sidebar::is_pinned(app, path);
+            payload.paths.iter().filter(pinnable).cloned().collect()
         }
-        app.files.drop.set(Some(path.to_path_buf()));
-        let (generation, path) = (app.files.drop.generation, path.to_path_buf());
+        DropAction::Tag(tag) => {
+            payload.paths.iter().filter(|path| !sidebar::tags_for(app, path).contains(tag)).cloned().collect()
+        }
+    };
+    if !app.files.drop.answer(target.clone(), paths) {
+        return;
+    }
+    if let DropAction::Into(path) = &target.action
+        && target.spot.springs_open()
+        && app.cwd() != path
+    {
+        let (generation, path) = (app.files.drop.generation, path.clone());
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(Duration::from_millis(SPRING_OPEN_MS)).await;
             this.update(cx, |app, cx| {
-                let still_hovering =
-                    app.files.drop.generation == generation && app.files.drop.target.as_deref() == Some(path.as_path());
-                if still_hovering && cx.has_active_drag() {
-                    app.files.drop.set(None);
-                    app.navigate(path, cx);
+                if app.files.drop.generation == generation && cx.has_active_drag() {
+                    spring_open(app, path, cx);
                 }
             })
             .ok();
         })
         .detach();
-        cx.notify();
-    } else if is_target {
-        app.files.drop.set(None);
-        cx.notify();
+    }
+    cx.notify();
+}
+
+/// Go into the folder the drag is held over. It stays the target.
+fn spring_open(app: &mut FmApp, path: PathBuf, cx: &mut Context<FmApp>) {
+    let Some(lit) = app.files.drop.lit.borrow().clone() else { return };
+    let at = app.files.drop.at;
+    app.navigate(path.clone(), cx);
+    app.files.drop.opened(lit, &path, at);
+}
+
+/// The button was released: do what is lit, or nothing.
+pub fn release(app: &mut FmApp, _: &DragPayload, window: &mut Window, cx: &mut Context<FmApp>) {
+    let lit = app.files.drop.lit.borrow_mut().take();
+    app.files.drop.clear();
+    cx.notify();
+    let Some(Lit { target, paths, .. }) = lit else { return };
+    match target.action {
+        DropAction::Into(dest) => ops::start_transfer(app, paths, dest, kind_for(window.modifiers()), cx),
+        DropAction::Pin => sidebar::pin_all(app, &paths, cx),
+        DropAction::Tag(tag) => paths.iter().for_each(|path| sidebar::add_tag(app, path, &tag, cx)),
     }
 }
 
@@ -210,7 +419,7 @@ pub fn drag_move_window(app: &mut FmApp, ev: &DragMoveEvent<DragPayload>, window
     }
     // From here the compositor owns the gesture; the button release goes to the drop target.
     cx.stop_active_drag(window);
-    app.files.drop.set(None);
+    app.files.drop.clear();
     app.files.marquee.press_on_handle = false;
     cx.notify();
 }
@@ -374,41 +583,29 @@ fn to_drag_icon(pixmap: tiny_skia::Pixmap, scale: u32) -> ExternalDragIcon {
     ExternalDragIcon { width, height, scale, bgra }
 }
 
-/// The payload was released over the folder `dest`.
-pub fn drop_into(app: &mut FmApp, payload: &DragPayload, dest: PathBuf, window: &mut Window, cx: &mut Context<FmApp>) {
-    app.files.drop.set(None);
-    cx.notify();
-    if crate::fs_model::tag_of(&dest).is_some() || !can_drop(&payload.paths, &dest) {
-        return;
-    }
-    // Things that already live in `dest` stay where they are.
-    let sources: Vec<PathBuf> = payload.paths.iter().filter(|src| src.parent() != Some(dest.as_path())).cloned().collect();
-    if sources.is_empty() {
-        return;
-    }
-    ops::start_transfer(app, sources, dest, kind_for(window.modifiers()), cx);
-}
-
-/// Lit rim of the drop target, `radius` its corners; a faint light swells in just before the
-/// folder springs open.
-pub fn outline(t: &Theme, generation: usize, radius: f32) -> AnyElement {
+/// Lit rim of a drop target, `radius` its corners. If a drag held there opens the folder, a faint
+/// light swells in just before.
+pub fn outline(t: &Theme, spot: Spot, generation: usize, radius: f32) -> AnyElement {
     let light = t.fg_strong;
-    div()
+    let rim = div()
         .absolute()
         .inset_0()
         .rounded(px(radius))
         .border_1()
         .border_color(alpha(light, 0.35))
-        .child(div().absolute().top(px(-1.)).left(px(radius * 0.7)).right(px(radius * 0.7)).h(px(1.)).bg(light))
-        .with_animation(
-            ("spring-open", generation),
-            Animation::new(Duration::from_millis(SPRING_OPEN_MS)),
-            move |el, delta| {
-                let swell = ((delta - 0.5) / 0.4).clamp(0., 1.);
-                el.bg(alpha(light, 0.1 * swell * swell * (3. - 2. * swell)))
-            },
-        )
-        .into_any_element()
+        .child(div().absolute().top(px(-1.)).left(px(radius * 0.7)).right(px(radius * 0.7)).h(px(1.)).bg(light));
+    if !spot.springs_open() {
+        return rim.into_any_element();
+    }
+    rim.with_animation(
+        ("spring-open", generation),
+        Animation::new(Duration::from_millis(SPRING_OPEN_MS)),
+        move |el, delta| {
+            let swell = ((delta - 0.5) / 0.4).clamp(0., 1.);
+            el.bg(alpha(light, 0.1 * swell * swell * (3. - 2. * swell)))
+        },
+    )
+    .into_any_element()
 }
 
 #[cfg(test)]
@@ -422,7 +619,7 @@ mod tests {
         if image {
             let _ = thumb.set(Some(Thumb { side: 64, rgba: vec![255; 64 * 64 * 4] }));
         }
-        DragPayload { paths: Arc::new(paths), folders: false, icon: Icon::File, image: None, thumb }
+        DragPayload { paths: Arc::new(paths), folders: Arc::default(), icon: Icon::File, image: None, thumb }
     }
 
     #[test]
@@ -437,5 +634,102 @@ mod tests {
                 assert_eq!(icon.bgra.len(), (icon.width * icon.height * 4) as usize);
             }
         }
+    }
+
+    fn at(x: f32, y: f32) -> Point<Pixels> {
+        gpui::point(px(x), px(y))
+    }
+
+    fn paths(list: &[&str]) -> Vec<PathBuf> {
+        list.iter().map(PathBuf::from).collect()
+    }
+
+    /// The pointer moves; `under` are the targets below it, topmost first.
+    fn hover(drop: &mut DropState, x: f32, y: f32, under: &[(&Target, &[&str])]) {
+        drop.moved(at(x, y));
+        for (target, list) in under {
+            drop.answer((*target).clone(), paths(list));
+        }
+    }
+
+    #[test]
+    fn a_drop_acts_on_what_is_lit() {
+        let mut drop = DropState { payload: Some(payload(2, false)), ..Default::default() };
+        let row = Target::folder(Spot::Row, "/a/docs");
+        let files = Target::folder(Spot::Files, "/a");
+        let teal = Target { spot: Spot::Tag, action: DropAction::Tag("green".into()) };
+        // The topmost target answers for all, also when it has nothing to do.
+        hover(&mut drop, 10., 10., &[(&row, &["/f"]), (&files, &["/f"])]);
+        assert!(drop.is_lit(&row) && !drop.is_lit(&files));
+        hover(&mut drop, 10., 40., &[(&row, &[]), (&files, &["/f"])]);
+        assert!(drop.lit.borrow().is_none());
+        hover(&mut drop, 10., 80., &[(&files, &["/f"])]);
+        assert!(drop.is_lit(&files));
+        hover(&mut drop, 10., 90., &[(&teal, &["/f"])]);
+        assert!(drop.is_lit(&teal));
+        // Beside every target.
+        hover(&mut drop, 10., 99., &[]);
+        assert!(drop.lit.borrow().is_none());
+    }
+
+    #[test]
+    fn one_folder_in_two_spots_is_two_targets() {
+        let mut drop = DropState::default();
+        let (place, above) = (Target::folder(Spot::Place, "/home/me"), Target::folder(Spot::Above, "/home/me"));
+        hover(&mut drop, 0., 0., &[(&above, &["/f"])]);
+        assert!(drop.is_lit(&above) && !drop.is_lit(&place));
+        // The same target keeps its timer, another one starts a new one.
+        let generation = drop.generation;
+        hover(&mut drop, 1., 0., &[(&above, &["/f"])]);
+        assert_eq!(drop.generation, generation);
+        hover(&mut drop, 9., 0., &[(&place, &["/f"])]);
+        assert_ne!(drop.generation, generation);
+        // What the header shows changes with the folder, so it never opens one.
+        assert!(!Spot::Above.springs_open() && Spot::Row.springs_open());
+    }
+
+    #[test]
+    fn an_opened_folder_stays_the_target() {
+        let mut drop = DropState::default();
+        let (row, inner) = (Target::folder(Spot::Row, "/a/docs"), Target::folder(Spot::Row, "/a/docs/notes"));
+        hover(&mut drop, 50., 100., &[(&row, &["/f"])]);
+        let lit = drop.lit.borrow().clone().unwrap();
+        drop.dim(); // navigating does that
+        drop.opened(lit, Path::new("/a/docs"), at(50., 100.));
+        let docs = Target::folder(Spot::Files, "/a/docs");
+        assert!(drop.is_lit(&docs));
+        // A hand that shakes does not hit the row that is under the pointer now.
+        hover(&mut drop, 55., 110., &[(&inner, &["/f"])]);
+        assert!(drop.is_lit(&docs));
+        hover(&mut drop, 55., 130., &[(&inner, &["/f"])]);
+        assert!(drop.is_lit(&inner));
+    }
+
+    #[test]
+    fn what_a_folder_takes() {
+        let list = paths(&["/a/x", "/a/dir", "/b/y"]);
+        assert_eq!(paths_into(&list, Path::new("/b")), paths(&["/a/x", "/a/dir"]));
+        assert_eq!(paths_into(&list, Path::new("/a")), paths(&["/b/y"]));
+        assert!(paths_into(&list, Path::new("/a/dir")).is_empty());
+        assert!(paths_into(&list, Path::new("/a/dir/deep")).is_empty());
+        assert!(paths_into(&list[..2], Path::new("/a")).is_empty());
+        assert!(paths_into(&list, &fs_model::trash_dir()).is_empty());
+        assert!(paths_into(&list, &fs_model::tag_location("red")).is_empty());
+    }
+
+    #[test]
+    fn the_chip_says_what_a_release_does() {
+        let say = |action: DropAction, list: &[&str], folders, kind| {
+            let lit = Lit { target: Target { spot: Spot::Row, action }, paths: paths(list), folders };
+            let (verb, what, place) = words(&lit, kind);
+            format!("{verb} {what}{place}").replace('\u{a0}', " ")
+        };
+        let into = || DropAction::Into("/a/packages".into());
+        let four = ["/1", "/2", "/3", "/4"];
+        assert_eq!(say(into(), &four, false, TransferKind::Move), "Move 4 files to packages");
+        assert_eq!(say(into(), &four, true, TransferKind::Copy), "Copy 4 items to packages");
+        assert_eq!(say(DropAction::Pin, &["/a/hosts"], true, TransferKind::Move), "Pin hosts");
+        assert_eq!(say(DropAction::Pin, &["/a", "/b"], true, TransferKind::Copy), "Pin 2 folders");
+        assert_eq!(say(DropAction::Tag("green".into()), &four[..2], false, TransferKind::Copy), "Tag 2 files Teal");
     }
 }
