@@ -72,6 +72,9 @@ pub struct Tab {
     pub selected: BTreeSet<PathBuf>,
     /// Anchor row for shift-extend.
     pub anchor: Option<usize>,
+    /// The entry of the last plain click, until the cursor moves or the folder changes: what a
+    /// double click opens, and what ctrl+click adds to.
+    pub clicked: Option<PathBuf>,
     /// Live filter text (toolbar filter field).
     pub filter: String,
     pub load: LoadState,
@@ -101,6 +104,7 @@ impl Tab {
             cursor: 0,
             selected: BTreeSet::new(),
             anchor: None,
+            clicked: None,
             filter: String::new(),
             load: LoadState::Loading,
             loading_since: Instant::now(),
@@ -138,13 +142,29 @@ impl Tab {
         self.selected.contains(path)
     }
 
-    /// Before ctrl+click on `row`: the row clicked plainly just before (`clicked`) counts as
-    /// selected too. Not a cursor that only happens to be somewhere.
-    pub fn select_clicked(&mut self, clicked: Option<&Path>, row: usize) {
+    /// Show the folder `path` instead, with the cursor on `cursor_on` once it is read.
+    fn enter(&mut self, path: PathBuf, cursor_on: Option<PathBuf>) {
+        self.path = path;
+        self.entries.clear();
+        self.visible.clear();
+        self.cursor = 0;
+        self.selected.clear();
+        self.anchor = None;
+        self.clicked = None;
+        self.filter.clear();
+        self.search = None;
+        self.pending_cursor = cursor_on;
+        self.pending_rename = false;
+    }
+
+    /// Before ctrl+click on `row`: the row clicked plainly just before counts as selected too.
+    /// Not a cursor that only happens to be somewhere.
+    pub fn select_clicked(&mut self, row: usize) {
+        let clicked = self.clicked.take();
         if self.selected.is_empty()
             && row != self.cursor
             && let Some(path) = self.cursor_entry().map(|e| e.path.clone())
-            && clicked == Some(path.as_path())
+            && clicked.as_ref() == Some(&path)
         {
             self.selected.insert(path);
         }
@@ -341,17 +361,7 @@ impl FmApp {
     }
 
     fn enter(&mut self, path: PathBuf, cursor_on: Option<PathBuf>, cx: &mut Context<Self>) {
-        let tab = self.tab_mut();
-        tab.path = path;
-        tab.entries.clear();
-        tab.visible.clear();
-        tab.cursor = 0;
-        tab.selected.clear();
-        tab.anchor = None;
-        tab.filter.clear();
-        tab.search = None;
-        tab.pending_cursor = cursor_on;
-        tab.pending_rename = false;
+        self.tab_mut().enter(path, cursor_on);
         self.files.drop.dim();
         toolbar::on_directory_changed(self, cx);
         self.load_active(cx);
@@ -649,6 +659,7 @@ impl FmApp {
         tab.cursor = row;
         // Shift extends from where the cursor is now.
         tab.anchor = None;
+        tab.clicked = None;
         tab.scroll.scroll_to_item(row, ScrollStrategy::Top);
         self.selection_changed(cx);
         cx.notify();
@@ -1035,27 +1046,44 @@ mod tests {
         let mut tab = tab(&["a", "b", "c", "d"]);
         // Clicked `b`, then ctrl+click on `d`, and once more on `d`.
         tab.cursor = 1;
-        tab.select_clicked(Some(Path::new("/d/b")), 3);
+        tab.clicked = Some("/d/b".into());
+        tab.select_clicked(3);
         tab.toggle(3);
         assert_eq!(tab.targets(), paths(&["/d/b", "/d/d"]));
         tab.cursor = 3;
-        tab.select_clicked(None, 3);
+        tab.select_clicked(3);
         tab.toggle(3);
         assert_eq!(tab.targets(), paths(&["/d/b"]));
 
         // A cursor nobody put there with a click is not taken along.
         tab.selected.clear();
         tab.cursor = 0;
-        tab.select_clicked(None, 2);
+        tab.select_clicked(2);
         tab.toggle(2);
         assert_eq!(tab.targets(), paths(&["/d/c"]));
         // Nor is a clicked row the cursor has left since.
         tab.selected.clear();
-        tab.select_clicked(Some(Path::new("/d/b")), 2);
+        tab.clicked = Some("/d/b".into());
+        tab.select_clicked(2);
         assert!(tab.selected.is_empty());
         // Ctrl+click on the clicked row itself selects it.
-        tab.select_clicked(Some(Path::new("/d/a")), 0);
+        tab.clicked = Some("/d/a".into());
+        tab.select_clicked(0);
         tab.toggle(0);
         assert_eq!(tab.selected.len(), 1);
+    }
+
+    #[test]
+    fn a_click_is_forgotten_in_another_folder() {
+        let mut tab = tab(&["dir", "b"]);
+        tab.clicked = Some("/d/dir".into());
+        let (entries, visible) = (tab.entries.clone(), tab.visible.clone());
+        // Into the folder and back: the cursor is on it again, but nobody clicked it here.
+        tab.enter("/d/dir".into(), None);
+        tab.enter("/d".into(), Some("/d/dir".into()));
+        (tab.entries, tab.visible, tab.cursor) = (entries, visible, 0);
+        tab.select_clicked(1);
+        tab.toggle(1);
+        assert_eq!(tab.targets(), [PathBuf::from("/d/b")]);
     }
 }

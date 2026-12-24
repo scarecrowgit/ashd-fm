@@ -78,8 +78,6 @@ pub struct FileViewState {
     width: Rc<Cell<f32>>,
     rename_input: Entity<TextInput>,
     rename: Option<RenameState>,
-    /// The entry of the last plain click: what a double click opens.
-    clicked: Option<PathBuf>,
     pub drop: DropState,
     marquee: marquee::MarqueeState,
     _subscriptions: Vec<Subscription>,
@@ -99,7 +97,6 @@ impl FileViewState {
             width: Rc::new(Cell::new(0.)),
             rename_input,
             rename: None,
-            clicked: None,
             drop: DropState::default(),
             marquee: marquee::MarqueeState::default(),
             _subscriptions: subscriptions,
@@ -259,12 +256,11 @@ fn on_entry_click(app: &mut FmApp, row: usize, path: &PathBuf, ev: &ClickEvent, 
     let plain = !(modifiers.shift || modifiers.control || modifiers.platform);
     if plain
         && ev.click_count() >= 2
-        && let Some(first) = app.files.clicked.take().and_then(|first| app.tab().row_of(&first))
+        && let Some(first) = app.tab_mut().clicked.take().and_then(|first| app.tab().row_of(&first))
     {
         app.set_cursor(first, cx);
         return app.open_cursor(cx);
     }
-    let clicked = app.files.clicked.take();
     let Some(row) = current_row(app, row, path) else { return };
     if modifiers.shift {
         let anchor = app.tab().anchor.unwrap_or(app.tab().cursor);
@@ -272,14 +268,14 @@ fn on_entry_click(app: &mut FmApp, row: usize, path: &PathBuf, ev: &ClickEvent, 
         app.set_cursor(row, cx);
         app.tab_mut().anchor = Some(anchor);
     } else if modifiers.control || modifiers.platform {
-        app.tab_mut().select_clicked(clicked.as_deref(), row);
+        app.tab_mut().select_clicked(row);
         app.toggle_selected(row, cx);
         app.set_cursor(row, cx);
         app.tab_mut().anchor = Some(row);
     } else {
         app.clear_selection(cx);
         app.set_cursor(row, cx);
-        app.files.clicked = Some(path.clone());
+        app.tab_mut().clicked = Some(path.clone());
     }
 }
 
@@ -654,7 +650,7 @@ fn grid_body(app: &mut FmApp, cx: &mut Context<FmApp>) -> AnyElement {
         app.files.grid_scroll.scroll_to_item(seen.2 / columns, ScrollStrategy::Top);
         app.files.grid_seen = Some(seen);
     }
-    uniform_list(
+    let grid = uniform_list(
         "file-grid",
         count.div_ceil(columns) + GRID_TAIL_ROWS,
         cx.processor(move |this, range: Range<usize>, _window, cx| {
