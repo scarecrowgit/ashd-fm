@@ -533,7 +533,10 @@ fn image(path: &Path, width: u32, height: u32, file_size: u64, pane: f32, t: &Th
         (0, _) | (_, 0) => 180.,
         _ if w < inner => h,
         _ => inner * h / w,
-    };
+    }
+    .clamp(48., IMAGE_MAX_H);
+    let scale = if w > 0. && h > 0. { (inner / w).min(frame_h / h).min(1.) } else { 0. };
+    let (pic_w, pic_h) = if scale > 0. { (w * scale, h * scale) } else { (inner, frame_h) };
     let muted = t.fg_muted;
     let placeholder = move || {
         div()
@@ -546,9 +549,15 @@ fn image(path: &Path, width: u32, height: u32, file_size: u64, pane: f32, t: &Th
     };
     let picture = if file_size <= IMAGE_MAX_BYTES {
         img(path.to_path_buf())
-            .size_full()
-            .rounded(t.radius_row - px(1.))
-            .object_fit(if w >= inner { ObjectFit::Contain } else { ObjectFit::ScaleDown })
+            // The size it is drawn at, and never more than the frame: GPUI gives an image the
+            // shape of its file, whatever the box around it.
+            .w(px(pic_w))
+            .h(px(pic_h))
+            .max_w(px(inner))
+            .max_h(px(frame_h))
+            // Only a picture that fills the frame has to follow its corners.
+            .rounded(if pic_w + 1. > inner { t.radius_row - px(1.) } else { px(0.) })
+            .object_fit(ObjectFit::Contain)
             .with_fallback(placeholder)
             .into_any_element()
     } else {
@@ -556,12 +565,15 @@ fn image(path: &Path, width: u32, height: u32, file_size: u64, pane: f32, t: &Th
     };
     div()
         .w_full()
-        .h(px(frame_h.clamp(48., IMAGE_MAX_H) + 2.))
+        .h(px(frame_h + 2.))
         .min_h_0()
         .border_1()
         .border_color(t.line)
         .rounded(t.radius_row)
         .overflow_hidden()
+        .flex()
+        .items_center()
+        .justify_center()
         .child(picture)
         .into_any_element()
 }

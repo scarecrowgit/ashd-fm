@@ -821,7 +821,9 @@ fn image_body(path: &Path, width: u32, height: u32, body: Size<f32>, t: &Theme) 
     let known = width > 0 && height > 0;
     let (w, h) = (width as f32, height as f32);
     let zoom = ((max_w - 2.) / w).min((max_h - 2.) / h).min(1.);
-    let picture = img(path.to_path_buf()).size_full().object_fit(ObjectFit::ScaleDown).with_fallback({
+    // In px and never more than that: GPUI gives an image the shape of its file, whatever the box.
+    let (pic_w, pic_h) = if known { ((w * zoom).max(1.), (h * zoom).max(1.)) } else { (max_w, max_h) };
+    let picture = img(path.to_path_buf()).w(px(pic_w)).h(px(pic_h)).max_w(px(pic_w)).max_h(px(pic_h)).object_fit(ObjectFit::ScaleDown).with_fallback({
         let t = t.clone();
         move || note("This picture cannot be shown.", &t)
     });
@@ -829,14 +831,14 @@ fn image_body(path: &Path, width: u32, height: u32, body: Size<f32>, t: &Theme) 
         div()
             .relative()
             .flex_none()
-            .w(px((w * zoom).max(1.) + 2.))
-            .h(px((h * zoom).max(1.) + 2.))
+            .w(px(pic_w + 2.))
+            .h(px(pic_h + 2.))
             .border_1()
             .border_color(t.line)
             .child(checkerboard(t))
             .child(div().relative().size_full().child(picture))
     } else {
-        div().flex_none().w(px(max_w)).h(px(max_h)).child(picture)
+        div().flex().flex_none().items_center().justify_center().w(px(max_w)).h(px(max_h)).child(picture)
     };
     div().size_full().flex().items_center().justify_center().child(frame).into_any_element()
 }
