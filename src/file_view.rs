@@ -255,13 +255,16 @@ fn on_entry_click(app: &mut FmApp, row: usize, path: &PathBuf, ev: &ClickEvent, 
     }
     // The first click can close the selection bar, and the rows move up under the pointer: the
     // second one then lands on another row, but the user means the first.
-    if ev.click_count() >= 2
+    let modifiers = ev.modifiers();
+    let plain = !(modifiers.shift || modifiers.control || modifiers.platform);
+    if plain
+        && ev.click_count() >= 2
         && let Some(first) = app.files.clicked.take().and_then(|first| app.tab().row_of(&first))
     {
         app.set_cursor(first, cx);
         return app.open_cursor(cx);
     }
-    app.files.clicked = None;
+    let clicked = app.files.clicked.take();
     let Some(row) = current_row(app, row, path) else { return };
     let modifiers = ev.modifiers();
     if modifiers.shift {
@@ -269,6 +272,7 @@ fn on_entry_click(app: &mut FmApp, row: usize, path: &PathBuf, ev: &ClickEvent, 
         app.select_range(anchor, row, cx);
         app.set_cursor(row, cx);
         app.tab_mut().anchor = Some(anchor);
+        app.tab_mut().select_clicked(clicked.as_deref(), row);
     } else if modifiers.control || modifiers.platform {
         app.toggle_selected(row, cx);
         app.set_cursor(row, cx);

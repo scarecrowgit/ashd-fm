@@ -138,6 +138,27 @@ impl Tab {
         self.selected.contains(path)
     }
 
+    /// Before ctrl+click on `row`: the row clicked plainly just before (`clicked`) counts as
+    /// selected too. Not a cursor that only happens to be somewhere.
+    pub fn select_clicked(&mut self, clicked: Option<&Path>, row: usize) {
+        if self.selected.is_empty()
+            && row != self.cursor
+            && let Some(path) = self.cursor_entry().map(|e| e.path.clone())
+            && clicked == Some(path.as_path())
+        {
+            self.selected.insert(path);
+        }
+    }
+
+    /// Select or let go of one row.
+    fn toggle(&mut self, row: usize) {
+        if let Some(path) = self.entry_at(row).map(|e| e.path.clone())
+            && !self.selected.remove(&path)
+        {
+            self.selected.insert(path);
+        }
+    }
+
     /// What an operation acts on: the multi-selection, or else the cursor row.
     pub fn targets(&self) -> Vec<PathBuf> {
         if self.selected.is_empty() {
@@ -626,8 +647,9 @@ impl FmApp {
     }
 
     pub fn move_cursor(&mut self, delta: isize, cx: &mut Context<Self>) {
+        // Shift extends from where the cursor is now.
+        tab.anchor = None;
         let cur = self.tab().cursor as isize;
-        self.tab_mut().anchor = None;
         self.set_cursor((cur + delta).max(0) as usize, cx);
     }
 
@@ -657,12 +679,7 @@ impl FmApp {
 
     /// ctrl-click / insert: toggle one row in the multi-selection.
     pub fn toggle_selected(&mut self, row: usize, cx: &mut Context<Self>) {
-        let tab = self.tab_mut();
-        if let Some(path) = tab.entry_at(row).map(|e| e.path.clone())
-            && !tab.selected.remove(&path)
-        {
-            tab.selected.insert(path);
-        }
+        self.tab_mut().toggle(row);
         cx.notify();
     }
 
@@ -965,5 +982,62 @@ impl Render for FmApp {
             // layers above the window content, bottom to top
             .children(quicklook::render(self, window, cx))
             .children(overlays::render(self, window, cx))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tab(names: &[&str]) -> Tab {
+        let mut tab = Tab::new(0, "/d".into());
+        tab.entries = names
+            .iter()
+            .map(|name| Entry {
+                name: name.to_string().into(),
+                path: Path::new("/d").join(name),
+                is_dir: false,
+                is_symlink: false,
+                symlink_target: None,
+                size: 1,
+                child_count: None,
+                modified: None,
+                mode: 0o644,
+                hidden: false,
+                file_type: fs_model::FileType::Text,
+            })
+            .collect();
+        tab.visible = (0..names.len()).collect();
+        tab
+    }
+
+    #[test]
+    fn ctrl_click_adds_to_the_clicked_row() {
+        let paths = |list: &[&str]| list.iter().map(PathBuf::from).collect::<Vec<_>>();
+        let mut tab = tab(&["a", "b", "c", "d"]);
+        // Clicked `b`, then ctrl+click on `d`, and once more on `d`.
+        tab.cursor = 1;
+        tab.select_clicked(Some(Path::new("/d/b")), 3);
+        tab.toggle(3);
+        assert_eq!(tab.targets(), paths(&["/d/b", "/d/d"]));
+        tab.cursor = 3;
+        tab.select_clicked(None, 3);
+        tab.toggle(3);
+        assert_eq!(tab.targets(), paths(&["/d/b"]));
+
+        // A cursor nobody put there with a click is not taken along.
+        tab.selected.clear();
+        tab.cursor = 0;
+        tab.select_clicked(None, 2);
+        tab.toggle(2);
+        assert_eq!(tab.targets(), paths(&["/d/c"]));
+        // Nor is a clicked row the cursor has left since.
+        tab.selected.clear();
+        tab.select_clicked(Some(Path::new("/d/b")), 2);
+        assert!(tab.selected.is_empty());
+        // Ctrl+click on the clicked row itself selects it.
+        tab.select_clicked(Some(Path::new("/d/a")), 0);
+        tab.toggle(0);
+        assert_eq!(tab.selected.len(), 1);
     }
 }
