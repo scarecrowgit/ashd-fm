@@ -284,60 +284,6 @@ pub fn lit_edge(radius: f32, cx: &App) -> Div {
         .child(side().right_0())
 }
 
-// overlays: `lit_edge` cannot be seen on a box with a border: GPUI paints a border after the
-// children. This one draws the whole border.
-/// The border of a card, its top edge lit: white along the top, fading down the sides. Add it
-/// as the last child of a `relative()` box with corners of `radius` px, a 1px border in
-/// `transparent_black()` (it keeps the room) and no `overflow_hidden()`.
-pub fn lit_border(radius: f32, cx: &App) -> Div {
-    let t = theme(cx);
-    let light = t.fg_strong;
-    let at = |y: f32| if y < 1. { light } else { alpha(light, 0.55 * (1. - (y - 2.).max(0.) / (EDGE_FALL - 2.))) };
-    // One colour per border, so the corners are cut into slices that get darker.
-    let cuts = [0., 1., 2., 4., 7., 10., radius.max(11.)];
-    let slices = cuts.windows(2).map(|cut| {
-        let (top, bottom) = (cut[0], cut[1]);
-        div().absolute().left_0().right_0().top(px(top)).h(px(bottom - top)).overflow_hidden().child(
-            div()
-                .absolute()
-                .left_0()
-                .right_0()
-                .top(px(-top))
-                // Corners are never rounder than half the height.
-                .h(px(radius * 2.))
-                .border_t_1()
-                .border_l_1()
-                .border_r_1()
-                .border_color(at((top + bottom - 1.) / 2.))
-                .rounded_t(px(radius)),
-        )
-    });
-    let side = || {
-        let from = cuts[cuts.len() - 1];
-        div().absolute().top(px(from)).h(px(EDGE_FALL - from)).w(px(1.)).bg(linear_gradient(
-            180.,
-            linear_color_stop(at(from), 0.),
-            linear_color_stop(alpha(light, 0.), 1.),
-        ))
-    };
-    let whole = || div().absolute().top(px(-1.)).left(px(-1.)).right(px(-1.)).bottom(px(-1.));
-    whole()
-        .child(div().size_full().border_1().border_color(t.frame).rounded(px(radius)))
-        // A card lower than the fall ends the light at its bottom corners.
-        .child(
-            div()
-                .absolute()
-                .top_0()
-                .left_0()
-                .right_0()
-                .bottom(px(radius))
-                .overflow_hidden()
-                .children(slices)
-                .child(side().left_0())
-                .child(side().right_0()),
-        )
-}
-
 /// A small floating box with one line of text: tooltips, the drag chip.
 pub fn tip(cx: &App) -> Div {
     let t = theme(cx);

@@ -240,7 +240,7 @@ fn open_item(path: &Path, is_dir: bool, picking: bool, caps: &Caps) -> Item {
     }
 }
 
-fn file_rows(path: &Path, is_dir: bool, pinned: bool, picking: bool, caps: &Caps) -> Vec<Row> {
+fn file_rows(path: &Path, is_dir: bool, pinned: bool, picking: bool, cwd: Option<&Path>, caps: &Caps) -> Vec<Row> {
     let mut rows = vec![
         Row::Item(open_item(path, is_dir, picking, caps)),
         Row::Item(Item::new(Icon::Window, "Open with", Cmd::Sub(SubKind::OpenWith)).disabled(is_dir)),
@@ -261,7 +261,9 @@ fn file_rows(path: &Path, is_dir: bool, pinned: bool, picking: bool, caps: &Caps
         // T opens one in the current folder, not in the one under the cursor.
         Item::new(Icon::Terminal, "Open terminal in folder", Cmd::Terminal)
     } else {
-        Item::new(Icon::Terminal, "Open terminal here", Cmd::Terminal).hint("T")
+        let item = Item::new(Icon::Terminal, "Open terminal here", Cmd::Terminal);
+        // The rows of a search lie in other folders than the one T opens.
+        if cwd.is_none() || cwd == path.parent() { item.hint("T") } else { item }
     };
     rows.extend([
         Row::Item(terminal.disabled(caps.terminal.is_none())),
@@ -419,7 +421,7 @@ pub(super) fn open(
             let known = app.tab().entries.iter().find(|e| e.path == path).map(|e| e.is_dir);
             let is_dir = known.unwrap_or_else(|| path.is_dir());
             let pinned = crate::sidebar::is_pinned(app, &path);
-            let rows = file_rows(&path, is_dir, pinned, app.picker.is_some(), &caps);
+            let rows = file_rows(&path, is_dir, pinned, app.picker.is_some(), app.real_cwd(), &caps);
             (vec![path], is_dir, rows)
         }
         MenuTarget::Pinned(path) => (vec![path], true, pinned_rows(app)),
@@ -791,9 +793,24 @@ fn launch(app: &mut FmApp, choice: &AppChoice, path: &Path, cx: &mut Context<FmA
     }
 }
 
-/// `tar --zstd -cf <name>.tar.zst` next to the items, in the background.
+/// The deepest folder that holds all of `paths`.
+fn common_folder(paths: &[PathBuf]) -> Option<PathBuf> {
+    let mut common = paths.first()?.parent()?.to_path_buf();
+    for path in paths {
+        while !path.starts_with(&common) || *path == common {
+            common = common.parent()?.to_path_buf();
+        }
+    }
+    Some(common)
+}
+
+/// `tar --zstd -cf <name>.tar.zst` next to the items, in the background. Items from several
+/// folders (a search, a tag) keep their folders inside the archive, which lands in the current
+/// folder.
 pub(super) fn compress(app: &mut FmApp, paths: Vec<PathBuf>, cx: &mut Context<FmApp>) {
-    let Some(parent) = paths.first().and_then(|p| p.parent()).map(Path::to_path_buf) else { return };
+    let Some(root) = common_folder(&paths) else { return };
+    let together = paths.iter().all(|p| p.parent() == Some(&root));
+    let parent = app.real_cwd().filter(|_| !together).map_or_else(|| root.clone(), Path::to_path_buf);
     toast(app, format!("Compressing {}", ops::describe(&paths)), cx);
     let task = cx.background_spawn({
         let parent = parent.clone();
@@ -810,9 +827,9 @@ pub(super) fn compress(app: &mut FmApp, paths: Vec<PathBuf>, cx: &mut Context<Fm
                 .arg("-cf")
                 .arg(&out)
                 .arg("-C")
-                .arg(&parent)
+                .arg(&root)
                 .arg("--")
-                .args(paths.iter().filter_map(|p| p.file_name()))
+                .args(paths.iter().filter_map(|p| p.strip_prefix(&root).ok()))
                 .stdin(Stdio::null())
                 .output();
             match output {
@@ -1183,7 +1200,7 @@ mod tests {
     fn first_item_follows_the_type() {
         let caps = Caps { tar: true, terminal: Some("kitty".into()), nvim: true, imv: false };
         let first = |name: &str, is_dir, picking| {
-            labels(&file_rows(&Path::new("/x").join(name), is_dir, false, picking, &caps))[0].to_string()
+            labels(&file_rows(&Path::new("/x").join(name), is_dir, false, picking, None, &caps))[0].to_string()
         };
         assert_eq!(first("flake.nix", false, false), "Open in nvim");
         assert_eq!(first("palette.png", false, false), "Open"); // no imv
@@ -1193,6 +1210,15 @@ mod tests {
         assert!(runs("\"/usr/bin/nvim\" %F", "nvim"));
         assert!(runs("/usr/bin/kitty --class nvim-wrapper -e nvim %F", "nvim"));
         assert!(!runs("/usr/bin/gedit %U", "nvim"));
+    }
+
+    #[test]
+    fn compress_from_several_folders() {
+        let paths = |list: &[&str]| list.iter().map(PathBuf::from).collect::<Vec<_>>();
+        assert_eq!(common_folder(&paths(&["/a/b/x", "/a/b/y"])), Some("/a/b".into()));
+        assert_eq!(common_folder(&paths(&["/a/b/x", "/a/c/d/y"])), Some("/a".into()));
+        assert_eq!(common_folder(&paths(&["/a/b/x", "/a/b"])), Some("/a".into()));
+        assert_eq!(common_folder(&[]), None);
     }
 
     #[test]

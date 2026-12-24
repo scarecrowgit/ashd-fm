@@ -8,7 +8,7 @@
 
 use std::path::PathBuf;
 
-use gpui::{AnyElement, Context, Entity, Focusable, SharedString, Subscription, Window, div, prelude::*, px};
+use gpui::{AnyElement, Context, Entity, Focusable, SharedString, Subscription, Window, div, prelude::*, px, relative};
 
 use crate::{
     app::FmApp,
@@ -163,7 +163,10 @@ pub fn accept(app: &mut FmApp, cx: &mut Context<FmApp>) {
                 return app.navigate(path, cx);
             }
             if path.exists() && picker.confirm_replace.as_ref() != Some(&path) {
-                app.picker.as_mut().unwrap().confirm_replace = Some(path);
+                let picker = app.picker.as_mut().unwrap();
+                picker.confirm_replace = Some(path);
+                // The button took the keyboard to the list, where letters are commands.
+                picker.needs_focus = true;
                 return cx.notify();
             }
             finish(app, vec![path], cx);
@@ -252,7 +255,7 @@ pub fn render(app: &mut FmApp, window: &mut Window, cx: &mut Context<FmApp>) -> 
         .bg(t.surface)
         .child(
             div()
-                .max_w(px(320.))
+                .max_w(relative(0.35))
                 .truncate()
                 .flex_none()
                 .text_color(if replacing { t.fg_strong } else { t.fg_muted })

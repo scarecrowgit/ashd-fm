@@ -101,7 +101,8 @@ All bindings are in `actions.rs`. Letter keys are bound in the context `Fm && !T
 they are dead while a `TextInput` has focus; when your text field/overlay closes call
 `app.focus_list(window)`. `esc` runs `FmApp::act_cancel`, which asks each module's
 `cancel()` (overlays → quicklook → toolbar → file_view) and stops at the first `true`.
-Overlay-specific keys (e.g. `s k r ↵` in the conflict dialog): add your own key context to the
+The keys sheet (`KEYS` in overlays.rs) lists every one of them: a new binding goes there too, or
+a test fails. Overlay-specific keys (e.g. `s k r ↵` in the conflict dialog): add your own key context to the
 overlay element + bindings scoped to it, or use `.on_key_down`.
 
 ## GPUI 0.2.2 cheat sheet
@@ -148,5 +149,5 @@ read until the first save.
 the `inode/directory` handler; the owner of `org.freedesktop.FileManager1` (`ashd-fm --dbus-service`,
 src/dbus_service.rs — "Show in folder"); the file dialog of portal-aware apps
 (xdg-desktop-portal-termfilechooser → `packaging/portal-wrapper.sh` → `ashd-fm --pick`,
-src/picker.rs); and the `Super+E` target in niri (chooser windows have app id `ashd-fm-picker`
+src/picker.rs; `--title TEXT` names the request in its bar); and the `Super+E` target in niri (chooser windows have app id `ashd-fm-picker`
 and float). Re-running it after the rename replaces the old `fm` entries and niri block.
