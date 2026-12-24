@@ -283,6 +283,7 @@ pub(super) fn render_conflict(app: &FmApp, window: &mut Window, cx: &mut Context
         content = content.child(
             div()
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .gap(px(8.))
                 .mt(px(18.))
@@ -299,10 +300,10 @@ pub(super) fn render_conflict(app: &FmApp, window: &mut Window, cx: &mut Context
                     button("conflict-rename", "Rename", ButtonKind::Secondary, cx)
                         .on_click(cx.listener(|app, _, window, cx| start_rename(app, window, cx))),
                 )
-                .child(div().flex_1())
                 .child(
                     link("conflict-stop", stop, cx)
                         .flex_none()
+                        .ml_auto()
                         .on_click(cx.listener(|app, _, window, cx| stop_job(app, window, cx))),
                 ),
         );

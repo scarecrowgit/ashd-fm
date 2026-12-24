@@ -137,7 +137,9 @@ fn jobs_fraction(jobs: &[&Job]) -> f32 {
 pub fn footer(app: &mut FmApp, window: &mut Window, cx: &mut Context<FmApp>) -> AnyElement {
     let t = theme(cx).clone();
     let jobs: Vec<&Job> = overlays::panel_jobs(app).collect();
-    let keys = f32::from(window.viewport_size().width) > theme::BREAK_LIST;
+    // What a job says needs the room of the keys where there is not enough for both.
+    let keys = f32::from(window.viewport_size().width)
+        > if jobs.is_empty() { theme::BREAK_LIST } else { theme::BREAK_SIDEBAR };
     let in_space = app.space.is_open();
 
     div()

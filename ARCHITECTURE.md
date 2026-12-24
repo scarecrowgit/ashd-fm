@@ -46,6 +46,7 @@ window. Each region is a module exposing:
 | `quicklook.rs` | Quick Look §5 | quicklook agent |
 | `space.rs` `space/scan.rs` | "Where did the space go?": what takes the room inside a folder; `space::link` / `space::open`. Takes the keyboard while open | space agent |
 | `ops.rs` `overlays.rs` | operations, menus, dialogs, toasts, key hints §6–7 | ops agent |
+| `overlays/opener.rs` | what a file opens in, and what the button or menu item for it says: the default application, else nvim (text) or imv (pictures) | ops agent |
 
 ### Rules for parallel work
 
@@ -86,8 +87,9 @@ window. Each region is a module exposing:
   `link`; `keycap`, `key_hint`; `button` (40 high) and `button_small` (32) with
   `ButtonKind::{Primary,Secondary,Ghost}`; `icon_button` (34), `icon_button_sized`,
   `icon_toggle` (stays lit); `field` (frame of a text field); `tick` (the light on the current
-  row's edge), `share_line` / `share_fill` (a line lit as far as a fraction), `lit_edge` (lit
-  top of a card), `tip` (small floating box); `hline`, `alpha(color, a)`.
+  row's edge), `share_line` / `share_fill` (a line lit as far as a fraction), `card_frame` +
+  `lit_border` (every card: the frame, and its lit border as the last child), `tip` (small
+  floating box); `hline`, `alpha(color, a)`.
 - `icons.rs` — `icon(Icon::Folder, 14.).text_color(t.fg_muted)`; `FileType::icon()`.
 - `fs_model.rs` — `Entry`, `FileType`, `read_dir`, `SortSpec`, `format_size`, `format_mtime`,
   `format_perms`, `display_path` (`~/…`), `expand_path`, `home_dir`, `trash_dir`.

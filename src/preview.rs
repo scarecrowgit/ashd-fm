@@ -304,7 +304,11 @@ fn actions(app: &FmApp, data: &PreviewData, cx: &mut Context<FmApp>) -> Div {
     let entry = data.entry.clone();
     let action = quicklook::primary_label(app, &entry);
     let busy = app.preview.extracting.as_deref() == Some(entry.path.as_path());
-    let primary = button_small("preview-open", if busy { "Extracting".into() } else { action }, ButtonKind::Secondary, cx);
+    let primary = button_small("preview-open", if busy { "Extracting".into() } else { action }, ButtonKind::Secondary, cx)
+        // Programs can have long names.
+        .flex_shrink()
+        .min_w_0()
+        .truncate();
     let primary = if busy {
         primary.opacity(0.6).cursor_default()
     } else {
