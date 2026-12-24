@@ -1,47 +1,66 @@
-//! Design tokens (tokens/tokens.json) as a GPUI global. Never hard-code hex in views:
+//! Design tokens as a GPUI global: the two themes, sizes, motion. Never hard-code hex in views:
 //! read `theme(cx)` (or `cx.global::<Theme>()`) and use its fields.
 
-use gpui::{App, BoxShadow, Global, Hsla, Pixels, SharedString, hsla, point, px, rgb};
+use gpui::{App, Global, Hsla, Pixels, SharedString, px, rgb};
 
-// ── layout constants (SPEC §3) ────────────────────────────────────────────────
-pub const TABS_H: f32 = 36.;
-pub const SIDEBAR_W: f32 = 230.;
-pub const SIDEBAR_RAIL_W: f32 = 44.;
+// ── layout constants ──────────────────────────────────────────────────────────
+pub const TABS_H: f32 = 32.;
 pub const TOOLBAR_H: f32 = 48.;
-pub const PREVIEW_W: f32 = 340.;
-pub const LIST_HEADER_H: f32 = 30.;
-pub const ROW_H: f32 = 30.;
-pub const FOOTER_H: f32 = 30.;
-pub const HINTBAR_H: f32 = 34.;
-/// Below this window width the preview pane collapses.
-pub const BREAK_PREVIEW: f32 = 1100.;
-/// Below this window width the sidebar becomes an icon rail.
-pub const BREAK_SIDEBAR: f32 = 820.;
+pub const LIST_HEADER_H: f32 = 26.;
+pub const ROW_H: f32 = 36.;
+pub const FOOTER_H: f32 = 36.;
+/// At this window width and below the side columns get narrower.
+pub const BREAK_MID: f32 = 1100.;
+/// At this window width and below the sidebar is hidden.
+pub const BREAK_SIDEBAR: f32 = 860.;
+/// At this window width and below only the list is left (no details pane, no footer keys).
+pub const BREAK_LIST: f32 = 640.;
 
-// ── motion (SPEC §9), milliseconds ────────────────────────────────────────────
-pub const DUR_INSTANT: u64 = 80;
-pub const DUR_FAST: u64 = 120;
-pub const DUR_FLYOUT: u64 = 160;
-pub const DUR_BASE: u64 = 220;
+/// Widths of the side columns (hairline included) for a window; `None` = not shown.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Columns {
+    pub sidebar: Option<f32>,
+    pub pane: Option<f32>,
+}
+
+/// The column layout of a window `width` px wide. `picking`: the window is a file chooser.
+pub fn columns(width: f32, picking: bool) -> Columns {
+    let mid = width <= BREAK_MID;
+    Columns {
+        sidebar: (width > BREAK_SIDEBAR).then_some(if mid && !picking { 184. } else { 208. }),
+        pane: (width > BREAK_LIST).then_some(if mid || picking { 300. } else { 348. }),
+    }
+}
+
+// ── type sizes ────────────────────────────────────────────────────────────────
+/// Page titles (line height 31), weight 500.
+pub const TEXT_TITLE: f32 = 26.;
+/// Card and pane headings (line height 23), weight 500.
+pub const TEXT_HEADING: f32 = 18.;
+/// Body text: rows, buttons (line height 21).
+pub const TEXT_BASE: f32 = 14.;
+/// Secondary text: notes, dates, menus, the footer (line height 19).
+pub const TEXT_SMALL: f32 = 13.;
+
+// ── motion, milliseconds ──────────────────────────────────────────────────────
+/// Press feedback.
+pub const DUR_INSTANT: u64 = 120;
+/// Hover, popups, small fades.
+pub const DUR_FAST: u64 = 180;
+pub const DUR_BASE: u64 = 280;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ThemeName {
     Ash,
-    Ink,
-    Midnight,
-    Moss,
     Lumen,
 }
 
 impl ThemeName {
-    pub const ALL: [ThemeName; 5] = [Self::Ash, Self::Ink, Self::Midnight, Self::Moss, Self::Lumen];
+    pub const ALL: [ThemeName; 2] = [Self::Ash, Self::Lumen];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Ash => "ash",
-            Self::Ink => "ink",
-            Self::Midnight => "midnight",
-            Self::Moss => "moss",
             Self::Lumen => "lumen",
         }
     }
@@ -59,28 +78,50 @@ impl ThemeName {
 #[derive(Clone)]
 pub struct Theme {
     pub name: ThemeName,
+    /// The window, and fields on a card.
     pub bg: Hsla,
+    /// Hovered rows, popups, cards.
     pub surface: Hsla,
+    /// The row under the cursor, hovered buttons.
     pub surface_2: Hsla,
+    /// Hairlines between regions; also the fill of selected rows and pressed buttons.
     pub line: Hsla,
+    /// Borders of controls and popups, the track of a [`crate::ui::share_line`].
     pub frame: Hsla,
+    /// Border of a hovered button or focused field, underline of a link.
+    pub line_strong: Hsla,
+    /// Titles, the current item.
+    pub fg_strong: Hsla,
     pub fg: Hsla,
+    /// Icons, sidebar items, explanations.
     pub fg_muted: Hsla,
+    /// Labels, sizes, dates, the footer.
+    pub fg_subtle: Hsla,
+    /// Light: the primary button, the tick on the current row, the filled part of a line.
     pub accent: Hsla,
+    pub accent_hover: Hsla,
     pub on_accent: Hsla,
     pub ok: Hsla,
     pub warn: Hsla,
     pub err: Hsla,
     pub info: Hsla,
+    /// Violet, blue, teal, amber, coral. Only for tags, git marks, shares of a whole and the
+    /// loading line; never for states, buttons or text.
+    pub spectrum: [Hsla; 5],
     pub syn_keyword: Hsla,
     pub syn_string: Hsla,
     pub syn_number: Hsla,
     pub syn_comment: Hsla,
     pub font_sans: SharedString,
     pub font_mono: SharedString,
-    pub radius_panel: Pixels,
-    pub radius_window: Pixels,
+    /// Keycaps, the rename field (5).
+    pub radius_sm: Pixels,
+    /// Rows, icon buttons, small buttons (8).
+    pub radius_row: Pixels,
+    /// Buttons, fields, menus (10).
     pub radius_control: Pixels,
+    /// Cards and dialogs (14).
+    pub radius_panel: Pixels,
 }
 
 impl Global for Theme {}
@@ -96,100 +137,66 @@ fn c(hex: u32) -> Hsla {
 }
 
 impl Theme {
-    #[allow(clippy::too_many_arguments)]
-    fn build(
-        name: ThemeName,
-        colors: [u32; 17],
-        sans: &'static str,
-        mono: &'static str,
-        radius: [f32; 3],
-    ) -> Self {
-        let [bg, surface, surface_2, line, frame, fg, fg_muted, accent, on_accent, ok, warn, err, info, sk, ss, sn, sc] =
-            colors;
-        Theme {
-            name,
-            bg: c(bg),
-            surface: c(surface),
-            surface_2: c(surface_2),
-            line: c(line),
-            frame: c(frame),
-            fg: c(fg),
-            fg_muted: c(fg_muted),
-            accent: c(accent),
-            on_accent: c(on_accent),
-            ok: c(ok),
-            warn: c(warn),
-            err: c(err),
-            info: c(info),
-            syn_keyword: c(sk),
-            syn_string: c(ss),
-            syn_number: c(sn),
-            syn_comment: c(sc),
-            font_sans: sans.into(),
-            font_mono: mono.into(),
-            radius_panel: px(radius[0]),
-            radius_window: px(radius[1]),
-            radius_control: px(radius[2]),
-        }
-    }
-
+    /// Layout, sizes, type and corners are the same in both themes; only colours differ.
     pub fn get(name: ThemeName) -> Self {
+        let base = Theme {
+            name,
+            bg: c(0x0A0A0A),
+            surface: c(0x111111),
+            surface_2: c(0x161616),
+            line: c(0x222222),
+            frame: c(0x2E2E2E),
+            line_strong: c(0x5A5A5A),
+            fg_strong: c(0xFFFFFF),
+            fg: c(0xEDEDED),
+            fg_muted: c(0xA1A1A1),
+            fg_subtle: c(0x808080),
+            accent: c(0xFFFFFF),
+            accent_hover: c(0xEDEDED),
+            on_accent: c(0x0A0A0A),
+            ok: c(0x4FD1B5),
+            warn: c(0xF2C14E),
+            err: c(0xFF6B5B),
+            info: c(0x5B9DFF),
+            spectrum: [0x9B87F5, 0x5B9DFF, 0x4FD1B5, 0xF2C14E, 0xFF6B5B].map(c),
+            syn_keyword: c(0xFFFFFF),
+            syn_string: c(0xA1A1A1),
+            syn_number: c(0xA1A1A1),
+            syn_comment: c(0x808080),
+            font_sans: "Geist".into(),
+            font_mono: "Geist Mono".into(),
+            radius_sm: px(5.),
+            radius_row: px(8.),
+            radius_control: px(10.),
+            radius_panel: px(14.),
+        };
         match name {
-            ThemeName::Ash => Self::build(
-                name,
-                [
-                    0x111110, 0x161615, 0x1B1B19, 0x2A2A27, 0x2A2A27, 0xDAD7CF, 0x96938B, 0xE0A458,
-                    0x161615, 0x9DBF86, 0xE6C25A, 0xE07A62, 0x8DB0D6, 0xE0A458, 0xC2BEB4, 0xDAD7CF,
-                    0x8A877F,
-                ],
-                "Inter",
-                "JetBrains Mono",
-                [0., 0., 0.],
-            ),
-            ThemeName::Ink => Self::build(
-                name,
-                [
-                    0x0E0F11, 0x15171A, 0x1A1D21, 0x2A2E34, 0x4A4F57, 0xE6E2D9, 0x9C998F, 0xFF5B3A,
-                    0x0E0F11, 0x8FC48C, 0xE7C35E, 0xF2667A, 0x8DB4E2, 0xFF6D4F, 0xC9C5BC, 0xE6E2D9,
-                    0x8C8982,
-                ],
-                "IBM Plex Sans",
-                "IBM Plex Mono",
-                [0., 0., 0.],
-            ),
-            ThemeName::Midnight => Self::build(
-                name,
-                [
-                    0x0B0D12, 0x12151C, 0x171B24, 0x252B38, 0x252B38, 0xE3E6EE, 0x9098A9, 0x7088FF,
-                    0x0B0D12, 0x8CCB9E, 0xE7C46A, 0xF07A7A, 0x7FC6E8, 0x8095FF, 0xB7BDCB, 0xE3E6EE,
-                    0x7D8496,
-                ],
-                "Inter Tight",
-                "Geist Mono",
-                [8., 6., 4.],
-            ),
-            ThemeName::Moss => Self::build(
-                name,
-                [
-                    0x0C0E0C, 0x121512, 0x171B17, 0x262C26, 0x2E352E, 0xDCE2D8, 0x8F998C, 0xA6D1A4,
-                    0x0C0E0C, 0xC2D98A, 0xE3C266, 0xE0806A, 0x8EB8D2, 0xA6D1A4, 0xC3CABF, 0xDCE2D8,
-                    0x7E887B,
-                ],
-                "Geist",
-                "Geist Mono",
-                [4., 3., 2.],
-            ),
-            ThemeName::Lumen => Self::build(
-                name,
-                [
-                    0x0A0A0A, 0x111111, 0x161616, 0x222222, 0x2E2E2E, 0xEDEDED, 0xA1A1A1, 0xFFFFFF,
-                    0x0A0A0A, 0x4FD1B5, 0xF2C14E, 0xFF6B5B, 0x5B9DFF, 0xFFFFFF, 0xA1A1A1, 0xEDEDED,
-                    0x808080,
-                ],
-                "Geist",
-                "Geist Mono",
-                [0., 0., 0.],
-            ),
+            ThemeName::Lumen => base,
+            ThemeName::Ash => Theme {
+                bg: c(0x111110),
+                surface: c(0x161615),
+                surface_2: c(0x1B1B19),
+                line: c(0x2A2A27),
+                frame: c(0x2A2A27),
+                line_strong: c(0x5C5952),
+                fg_strong: c(0xDAD7CF),
+                fg: c(0xDAD7CF),
+                fg_muted: c(0x96938B),
+                fg_subtle: c(0x8A877F),
+                accent: c(0xE0A458),
+                accent_hover: c(0xCF9650),
+                on_accent: c(0x161615),
+                ok: c(0x9DBF86),
+                warn: c(0xE6C25A),
+                err: c(0xE07A62),
+                info: c(0x8DB0D6),
+                spectrum: [0xE0A458, 0x8DB0D6, 0x9DBF86, 0xE6C25A, 0xE07A62].map(c),
+                syn_keyword: c(0xE0A458),
+                syn_string: c(0xC2BEB4),
+                syn_number: c(0xDAD7CF),
+                syn_comment: c(0x8A877F),
+                ..base
+            },
         }
     }
 
@@ -219,51 +226,21 @@ impl Theme {
         theme
     }
 
-    /// `--shadow-overlay`: menus, dialogs, autocomplete.
-    pub fn shadow_overlay(&self) -> Vec<BoxShadow> {
-        vec![BoxShadow {
-            color: hsla(0., 0., 0., 0.45),
-            offset: point(px(0.), px(24.)),
-            blur_radius: px(60.),
-            spread_radius: px(0.),
-        }]
-    }
-
-    /// `--shadow-quicklook`.
-    pub fn shadow_quicklook(&self) -> Vec<BoxShadow> {
-        vec![BoxShadow {
-            color: hsla(0., 0., 0., 0.55),
-            offset: point(px(0.), px(30.)),
-            blur_radius: px(80.),
-            spread_radius: px(0.),
-        }]
-    }
-
-    /// `--shadow-flyout`.
-    pub fn shadow_flyout(&self) -> Vec<BoxShadow> {
-        vec![BoxShadow {
-            color: hsla(0., 0., 0., 0.35),
-            offset: point(px(0.), px(18.)),
-            blur_radius: px(40.),
-            spread_radius: px(0.),
-        }]
-    }
-
-    /// `--scrim-modal`.
+    /// The veil between the window and a dialog.
     pub fn scrim(&self) -> Hsla {
-        hsla(0., 0., 0., 0.55)
+        Hsla { a: 0.66, ..self.bg }
     }
 }
 
-/// `--ease-standard` cubic-bezier(.2,.8,.2,1)
+/// Hover and other small changes: cubic-bezier(.22,1,.36,1)
 pub fn ease_standard(t: f32) -> f32 {
-    cubic_bezier(0.2, 0.8, 0.2, 1.0, t)
+    cubic_bezier(0.22, 1.0, 0.36, 1.0, t)
 }
-/// `--ease-enter` cubic-bezier(.16,1,.3,1)
+/// Things that appear: cubic-bezier(.16,1,.3,1)
 pub fn ease_enter(t: f32) -> f32 {
     cubic_bezier(0.16, 1.0, 0.3, 1.0, t)
 }
-/// `--ease-exit` cubic-bezier(.5,1,.89,1)
+/// Things that leave: cubic-bezier(.5,1,.89,1)
 pub fn ease_exit(t: f32) -> f32 {
     cubic_bezier(0.5, 1.0, 0.89, 1.0, t)
 }
@@ -290,4 +267,32 @@ pub fn cubic_bezier(x1: f32, y1: f32, x2: f32, y2: f32, t: f32) -> f32 {
         s = (lo + hi) / 2.;
     }
     bez(y1, y2, s)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_lumen_and_ash() {
+        assert_eq!(ThemeName::from_label("lumen"), Some(ThemeName::Lumen));
+        assert_eq!(ThemeName::from_label("ash"), Some(ThemeName::Ash));
+        assert_eq!(ThemeName::from_label("moss"), None);
+        assert_eq!(ThemeName::Ash.next(), ThemeName::Lumen);
+        assert_eq!(ThemeName::Lumen.next(), ThemeName::Ash);
+    }
+
+    #[test]
+    fn columns_by_width() {
+        let at = |w, picking| {
+            let c = columns(w, picking);
+            (c.sidebar, c.pane)
+        };
+        assert_eq!(at(1232., false), (Some(208.), Some(348.)));
+        assert_eq!(at(1100., false), (Some(184.), Some(300.)));
+        assert_eq!(at(914., false), (Some(184.), Some(300.)));
+        assert_eq!(at(860., false), (None, Some(300.)));
+        assert_eq!(at(640., false), (None, None));
+        assert_eq!(at(1232., true), (Some(208.), Some(300.)));
+    }
 }

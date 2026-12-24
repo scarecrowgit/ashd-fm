@@ -1,30 +1,38 @@
-//! Window chrome: tab strip 36, status footer 30, key-hint bar 34 (SPEC §3, §4.6).
+//! Window chrome: the tab strip (only with two tabs or more) and the footer.
+
+use std::time::Duration;
 
 use gpui::{AnyElement, Context, MouseButton, SharedString, Window, div, prelude::*, px};
 
 use crate::{
-    actions,
-    app::FmApp,
+    app::{FmApp, LoadState},
     fs_model::format_size,
     icons::Icon,
-    sidebar,
+    ops::{self, Job, JobState},
+    overlays,
     theme::{self, theme},
-    ui::{icon_button, keycap, label},
+    ui,
 };
 
-pub fn tabs(app: &mut FmApp, _window: &mut Window, cx: &mut Context<FmApp>) -> AnyElement {
+/// Strip above the header: tab names, the current one white over a lit piece of the hairline.
+/// `None` with a single tab.
+pub fn tabs(app: &mut FmApp, _window: &mut Window, cx: &mut Context<FmApp>) -> Option<AnyElement> {
+    if app.tabs.len() < 2 {
+        return None;
+    }
     let t = theme(cx).clone();
     let active = app.active_tab;
+    let strong = t.fg_strong;
     let mut strip = div()
         .h(px(theme::TABS_H))
         .flex_none()
         .flex()
-        .items_end()
-        .gap(px(2.))
-        .px(px(10.))
+        .gap(px(18.))
+        .pl(px(24.))
+        .pr(px(20.))
         .border_b_1()
         .border_color(t.line)
-        .bg(t.surface);
+        .text_size(px(theme::TEXT_SMALL));
 
     for (ix, tab) in app.tabs.iter().enumerate() {
         let is_active = ix == active;
@@ -33,154 +41,159 @@ pub fn tabs(app: &mut FmApp, _window: &mut Window, cx: &mut Context<FmApp>) -> A
             div()
                 .id(("tab", tab.id))
                 .relative()
-                .h(px(30.))
-                // Sit on top of the strip's bottom line so the active tab merges into the toolbar.
-                .mb(px(-1.))
-                .px(px(14.))
+                .h(px(theme::TABS_H))
+                .min_w_0()
                 .flex()
                 .items_center()
                 .gap(px(8.))
-                .border_1()
-                .border_b_0()
-                .font_family(t.font_mono.clone())
-                .text_size(px(12.))
                 .cursor_pointer()
-                .map(|d| {
-                    if is_active {
-                        d.bg(t.surface_2).border_color(t.line).text_color(t.fg).child(
-                            div().absolute().left_0().right_0().top_0().h(px(1.)).bg(t.accent),
-                        )
-                    } else {
-                        d.border_color(gpui::transparent_black()).text_color(t.fg_muted)
-                    }
-                })
-                .child(SharedString::from(tab.title()))
+                .text_color(if is_active { t.fg_strong } else { t.fg_subtle })
+                .hover(move |s| s.text_color(strong))
+                .child(div().min_w_0().truncate().child(SharedString::from(tab.title())))
                 .when(jobs > 0, |d| {
-                    let text = if jobs == 1 { "1 job".to_string() } else { format!("{jobs} jobs") };
                     d.child(
-                        div()
+                        ui::num(ops::plural(jobs as u64, "job"), cx)
                             .id(("tab-jobs", tab.id))
-                            .font_family(t.font_mono.clone())
-                            .text_size(px(9.5))
-                            .text_color(t.accent)
-                            .child(text.to_uppercase())
+                            .flex_none()
+                            .hover(move |s| s.text_color(strong))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 cx.stop_propagation();
-                                crate::overlays::toggle_jobs_panel(this, cx)
+                                overlays::toggle_jobs_panel(this, cx)
                             })),
                     )
                 })
+                // On the strip's hairline.
+                .when(is_active, |d| {
+                    d.child(div().absolute().left_0().right_0().bottom_0().h(px(1.)).bg(t.accent))
+                })
                 .on_click(cx.listener(move |this, _, _, cx| this.activate_tab(ix, cx)))
-                .on_mouse_down(
-                    MouseButton::Middle,
-                    cx.listener(move |this, _, _, cx| this.close_tab(ix, cx)),
-                ),
+                .on_mouse_down(MouseButton::Middle, cx.listener(move |this, _, _, cx| this.close_tab(ix, cx))),
         );
     }
 
-    strip
-        .child(
-            icon_button("tab-new", Icon::Plus, cx)
-                .on_click(cx.listener(|this, _, _, cx| this.new_tab(None, cx))),
-        )
-        .into_any_element()
+    Some(
+        strip
+            .child(
+                div().h_full().flex().flex_none().items_center().child(
+                    ui::icon_button_sized("tab-new", Icon::Plus, 24., 14., cx)
+                        .on_click(cx.listener(|this, _, _, cx| this.new_tab(None, cx))),
+                ),
+            )
+            .into_any_element(),
+    )
 }
 
-pub fn footer(app: &mut FmApp, _window: &mut Window, cx: &mut Context<FmApp>) -> AnyElement {
-    let t = theme(cx).clone();
+/// `14 items, 6.8K` (the size of the file under the cursor) or `4 selected, 190M`.
+fn status(app: &FmApp) -> String {
     let tab = app.tab();
-    let dot = || label("·", cx);
+    if !tab.selected.is_empty() {
+        let count = format!("{} selected", tab.selected.len());
+        return match tab.selected_files_size() {
+            Some(size) => format!("{count}, {}", format_size(size)),
+            None => count,
+        };
+    }
+    if tab.load != LoadState::Ready {
+        return String::new();
+    }
+    let count = ops::plural(tab.visible.len() as u64, "item");
+    match tab.cursor_entry() {
+        Some(entry) if !entry.is_dir => format!("{count}, {}", format_size(entry.size)),
+        _ => count,
+    }
+}
 
-    let mut row = div()
+/// `Copying 214 files, 12 s left`, or `2 jobs, 12 s left`.
+fn jobs_text(jobs: &[&Job]) -> String {
+    let title = match jobs {
+        [one] => one.title.to_string(),
+        many => ops::plural(many.len() as u64, "job"),
+    };
+    let detail = if jobs.iter().any(|j| j.state == JobState::WaitingConflict) {
+        Some("waiting for an answer".to_string())
+    } else if jobs.iter().all(|j| j.state == JobState::Paused) {
+        Some("paused".to_string())
+    } else {
+        // Jobs run side by side: the longest one says when everything is done.
+        let left: Option<Duration> =
+            jobs.iter().filter(|j| j.state == JobState::Running).filter_map(|j| j.eta).max();
+        left.map(overlays::format_eta)
+    };
+    match detail {
+        Some(detail) => format!("{title}, {detail}"),
+        None => title,
+    }
+}
+
+/// Share of all running jobs that is done.
+fn jobs_fraction(jobs: &[&Job]) -> f32 {
+    let total: u64 = jobs.iter().map(|j| j.total_bytes).sum();
+    if total == 0 {
+        return jobs.iter().map(|j| j.fraction()).sum::<f32>() / jobs.len().max(1) as f32;
+    }
+    (jobs.iter().map(|j| j.done_bytes).sum::<u64>() as f64 / total as f64) as f32
+}
+
+pub fn footer(app: &mut FmApp, window: &mut Window, cx: &mut Context<FmApp>) -> AnyElement {
+    let t = theme(cx).clone();
+    let jobs: Vec<&Job> = overlays::panel_jobs(app).collect();
+    let keys = f32::from(window.viewport_size().width) > theme::BREAK_LIST;
+
+    div()
+        .relative()
         .h(px(theme::FOOTER_H))
         .flex_none()
         .flex()
         .items_center()
-        .gap(px(10.))
-        .px(px(14.))
-        .border_t_1()
-        .border_color(t.line)
-        .bg(t.surface);
-
-    // SAFETY: geteuid has no preconditions.
-    if unsafe { libc::geteuid() } == 0 {
-        row = row.child(div().font_family(t.font_mono.clone()).text_size(px(11.)).text_color(t.err).child("ROOT"));
-    }
-    row = row.child(label(format!("{} items", tab.visible.len()), cx));
-
-    if !tab.selected.is_empty() {
-        row = row.child(dot()).child(
-            label(format!("{} selected · {}", tab.selected.len(), format_size(tab.selected_size())), cx)
-                .text_color(t.fg),
-        );
-    }
-    row = row
-        .child(dot())
-        .child(label(if app.show_hidden { "hidden on" } else { "hidden off" }, cx))
-        .child(div().flex_1());
-
-    // Right-hand parts (git, free space, theme name); joined by separators in the loop below.
-    let mut right: Vec<AnyElement> = Vec::new();
-    if let Some(branch) = app.git.branch.clone() {
-        let mut text = format!("git {branch}");
-        if app.git.ahead > 0 {
-            text += &format!(" ↑{}", app.git.ahead);
-        }
-        if app.git.behind > 0 {
-            text += &format!(" ↓{}", app.git.behind);
-        }
-        if app.git.modified > 0 {
-            text += &format!(" ~{}", app.git.modified);
-        }
-        right.push(label(text, cx).into_any_element());
-    }
-    if let Some(free) = sidebar::free_space_label(app) {
-        right.push(label(free, cx).into_any_element());
-    }
-    right.push(label(t.name.label(), cx).into_any_element());
-    // Separators go only between the parts that are actually present.
-    for (ix, part) in right.into_iter().enumerate() {
-        if ix > 0 {
-            row = row.child(dot());
-        }
-        row = row.child(part);
-    }
-    row.into_any_element()
-}
-
-pub fn hint_bar(_app: &mut FmApp, _window: &mut Window, cx: &mut Context<FmApp>) -> AnyElement {
-    let t = theme(cx).clone();
-    let hints: [(&[&str], &str); 8] = [
-        (&["↵"], "open"),
-        (&["space"], "quick look"),
-        (&["↑", "↓"], "move"),
-        (&["r"], "rename"),
-        (&["y", "p"], "copy/paste"),
-        (&["d"], "trash"),
-        (&["/"], "filter"),
-        (&["?"], "all keys"),
-    ];
-    let mut row = div()
-        .id("hint-bar")
-        .h(px(theme::HINTBAR_H))
-        .flex_none()
-        .flex()
-        .items_center()
         .gap(px(18.))
-        .px(px(14.))
+        .pl(px(24.))
+        .pr(px(20.))
         .border_t_1()
         .border_color(t.line)
-        .overflow_hidden();
-    for (keys, text) in hints {
-        row = row.child(
-            div()
-                .flex()
-                .flex_none()
-                .items_center()
-                .gap(px(6.))
-                .children(keys.iter().map(|k| keycap(*k, cx)))
-                .child(div().text_size(px(11.5)).text_color(t.fg_muted).child(text)),
-        );
-    }
-    row.on_click(|_, window, cx| window.dispatch_action(Box::new(actions::KeyHints), cx)).into_any_element()
+        .text_size(px(theme::TEXT_SMALL))
+        .line_height(px(19.))
+        .text_color(t.fg_subtle)
+        .whitespace_nowrap()
+        // SAFETY: geteuid has no preconditions.
+        .when(unsafe { libc::geteuid() } == 0, |d| {
+            d.child(div().flex_none().text_color(t.fg_strong).child("Administrator"))
+        })
+        .child(div().flex_none().child(status(app)))
+        .when(!jobs.is_empty(), |d| {
+            d.child(
+                div().min_w_0().overflow_hidden().child(
+                    ui::link("footer-jobs", jobs_text(&jobs), cx)
+                        .truncate()
+                        .on_click(cx.listener(|this, _, _, cx| overlays::toggle_jobs_panel(this, cx))),
+                ),
+            )
+            // Progress runs along the hairline above the footer.
+            .child(
+                ui::share_fill(div(), jobs_fraction(&jobs), 0.1, cx)
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .top(px(-2.))
+                    .h(px(2.))
+                    .bg(t.line),
+            )
+        })
+        .child(div().flex_1())
+        .when(keys, |d| {
+            d.child(
+                div()
+                    .id("footer-keys")
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(px(15.))
+                    .cursor_pointer()
+                    .child(ui::key_hint("Space", "Quick Look", 5., cx))
+                    .child(ui::key_hint("/", "Filter", 5., cx))
+                    .child(ui::key_hint("Ctrl+L", "Path", 5., cx))
+                    .child(ui::key_hint("?", "Keys", 5., cx))
+                    .on_click(|_, window, cx| window.dispatch_action(Box::new(crate::actions::KeyHints), cx)),
+            )
+        })
+        .into_any_element()
 }

@@ -138,7 +138,6 @@ impl Render for DragGhost {
                 .bg(t.surface)
                 .border_1()
                 .border_color(t.line)
-                .shadow(t.shadow_overlay())
                 .font_family(t.font_mono.clone())
                 .child(icon(self.icon, 14.).text_color(t.fg))
                 .child(div().max_w(px(240.)).truncate().text_size(px(11.5)).text_color(t.fg).child(self.label.clone()))

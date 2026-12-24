@@ -3,7 +3,7 @@
 //! fm runs as a modal picker for other applications (through
 //! xdg-desktop-portal-termfilechooser, see packaging/). The chosen absolute paths are
 //! written to `--out`, one per line; an empty file / no file means "cancelled".
-//! The hint bar is replaced by a bar with the mode, the file-name field (save) and
+//! The footer is replaced by a bar with the mode, the file-name field (save) and
 //! Cancel / accept buttons. `↵` on a file accepts it, `ctrl+↵` accepts in every mode.
 
 use std::path::PathBuf;
@@ -14,7 +14,7 @@ use crate::{
     app::FmApp,
     text_input::{TextInput, TextInputEvent},
     theme::theme,
-    ui::{ButtonKind, button, keycap, label},
+    ui::{ButtonKind, button_small, keycap, label},
 };
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -179,7 +179,10 @@ fn finish(app: &mut FmApp, paths: Vec<PathBuf>, cx: &mut Context<FmApp>) {
     cx.quit();
 }
 
-/// The bar that replaces the key-hint bar while picking.
+/// Height of the bar.
+pub const BAR_H: f32 = 48.;
+
+/// The bar that replaces the footer while picking.
 pub fn render(app: &mut FmApp, window: &mut Window, cx: &mut Context<FmApp>) -> AnyElement {
     let t = theme(cx).clone();
     let Some(picker) = app.picker.as_mut() else { return div().into_any_element() };
@@ -206,16 +209,16 @@ pub fn render(app: &mut FmApp, window: &mut Window, cx: &mut Context<FmApp>) -> 
     };
 
     let mut bar = div()
-        .h(px(48.))
+        .h(px(BAR_H))
         .flex_none()
         .flex()
         .items_center()
         .gap(px(12.))
         .px(px(14.))
         .border_t_1()
-        .border_color(t.accent)
+        .border_color(t.frame)
         .bg(t.surface)
-        .child(div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).flex_none().child(picker.title()));
+        .child(div().text_size(px(13.)).font_weight(FontWeight::MEDIUM).flex_none().child(picker.title()));
 
     if kind == PickKind::Save {
         let focused = picker.name_input.read(cx).is_focused(window);
@@ -253,12 +256,12 @@ pub fn render(app: &mut FmApp, window: &mut Window, cx: &mut Context<FmApp>) -> 
     }
 
     bar.child(
-        button("picker-cancel", "Cancel", ButtonKind::Ghost, cx)
+        button_small("picker-cancel", "Cancel", ButtonKind::Ghost, cx)
             .child(keycap("esc", cx))
             .on_click(cx.listener(|this, _, _, cx| cancel(this, cx))),
     )
     .child(
-        button("picker-accept", action, ButtonKind::Primary, cx)
+        button_small("picker-accept", action, ButtonKind::Primary, cx)
             .when(!enabled, |b| b.opacity(0.4))
             .on_click(cx.listener(|this, _, _, cx| accept(this, cx))),
     )

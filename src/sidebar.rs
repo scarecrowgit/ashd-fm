@@ -1,5 +1,5 @@
-//! Sidebar 230 (SPEC §4.1): places, devices, pinned folders, tags. Collapses to a 44px icon
-//! rail below `BREAK_SIDEBAR` with hover flyout labels.
+//! Sidebar: places, pinned folders, drives, tags. Its width comes from `theme::columns`, which
+//! also hides it in narrow windows.
 //!
 //! OWNER: sidebar agent.
 //!
@@ -8,7 +8,7 @@
 //! the last snapshot stored in `SidebarState`.
 //!
 //! API for other modules: [`toggle_pin`], [`is_pinned`], [`act_toggle_pin`], [`add_tag`], [`remove_tag`],
-//! [`tags_for`], [`tag_color`], [`TAG_NAMES`], [`free_space_label`].
+//! [`tags_for`], [`tag_color`], [`TAG_NAMES`].
 
 use std::{
     collections::HashMap,
@@ -22,9 +22,8 @@ use std::{
 };
 
 use gpui::{
-    Animation, AnimationExt, AnyElement, Context, Div, Hsla, MouseButton, MouseDownEvent, Render, SharedString,
-    Stateful, Window,
-    deferred, div, prelude::*, px, relative,
+    AnyElement, Context, Div, Hsla, MouseButton, MouseDownEvent, Render, SharedString, Stateful, Window, div,
+    prelude::*, px,
 };
 
 use crate::{
@@ -33,28 +32,26 @@ use crate::{
     fs_model,
     icons::{Icon, icon},
     mount_table::{self, MountEntry},
-    theme::{self, Theme, theme},
+    theme::{Theme, theme},
     ui,
 };
 
-/// Tag palette, in display order. Colours: see [`tag_color`].
-pub const TAG_NAMES: [&str; 5] = ["red", "yellow", "green", "blue", "accent"];
+/// Tag palette (stored names), in display order. Colours: see [`tag_color`]; what the user
+/// reads: `fs_model::tag_label`.
+pub const TAG_NAMES: [&str; 5] = ["accent", "blue", "green", "yellow", "red"];
 
 /// Devices are re-scanned at most this often.
 const DEVICE_REFRESH: Duration = Duration::from_secs(5);
-/// Delay before a rail item's flyout label appears.
-const FLYOUT_DELAY: Duration = Duration::from_millis(120);
-const PADDING: f32 = 6.;
-const ITEM_H: f32 = 28.;
-/// Capacity bar turns `warn` at this fill fraction.
-const WARN_FRACTION: f32 = 0.85;
+const ITEM_H: f32 = 34.;
+/// Left and right padding of rows and headers.
+const PAD: f32 = 20.;
 
 #[derive(Clone)]
 struct Place {
     path: PathBuf,
     name: SharedString,
     icon: Icon,
-    /// Right-aligned meta: item count (trash) or `git`.
+    /// Right-aligned meta: item count (downloads, trash).
     meta: Option<SharedString>,
 }
 
@@ -68,7 +65,7 @@ struct Mount {
     used: u64,
     /// Space available to the user.
     free: u64,
-    /// Listed under "devices" (a real block device, deduplicated).
+    /// Listed under "drives" (a real block device, deduplicated).
     shown: bool,
     removable: bool,
 }
@@ -80,7 +77,7 @@ struct Tag {
 
 pub struct SidebarState {
     places: Vec<Place>,
-    /// Every mount with a capacity (also the ones not listed), for `free_space_label`.
+    /// Every mount with a capacity (also the ones not listed).
     mounts: Vec<Mount>,
     /// Pinned folders, in display order (persisted in the `bookmarks` config file, whose
     /// name predates the rename to "pinned").
@@ -91,11 +88,6 @@ pub struct SidebarState {
     places_generation: u64,
     devices_generation: u64,
     last_device_refresh: Instant,
-    /// Rail flyout: hovered item key, whether its delay has elapsed, and a counter that
-    /// invalidates pending delay timers.
-    hover: Option<SharedString>,
-    hover_visible: bool,
-    hover_generation: u64,
 }
 
 impl SidebarState {
@@ -110,9 +102,6 @@ impl SidebarState {
             places_generation: 1,
             devices_generation: 1,
             last_device_refresh: Instant::now(),
-            hover: None,
-            hover_visible: false,
-            hover_generation: 0,
         }
     }
 }
@@ -129,17 +118,6 @@ pub fn on_directory_loaded(app: &mut FmApp, cx: &mut Context<FmApp>) {
         sb.devices_generation
     });
     spawn_refresh(devices, sb.places_generation, false, cx);
-}
-
-/// Footer text for the device holding the cwd, e.g. `64G free`.
-pub fn free_space_label(app: &FmApp) -> Option<String> {
-    let cwd = app.cwd();
-    app.sidebar
-        .mounts
-        .iter()
-        .filter(|m| cwd.starts_with(&m.mount))
-        .max_by_key(|m| m.mount.as_os_str().len())
-        .map(|m| format!("{} free", short_size(m.free)))
 }
 
 pub fn is_pinned(app: &FmApp, path: &Path) -> bool {
@@ -202,17 +180,9 @@ pub fn act_toggle_pin(app: &mut FmApp, _: &TogglePin, _: &mut Window, cx: &mut C
     }
 }
 
-/// Colour of a tag: red→err, yellow→warn, green→ok, blue→info, accent→accent
-/// (anything else: `fg_muted`).
+/// Colour of a tag: its place in the spectrum (names outside [`TAG_NAMES`]: `fg_muted`).
 pub fn tag_color(name: &str, t: &Theme) -> Hsla {
-    match name {
-        "red" => t.err,
-        "yellow" => t.warn,
-        "green" => t.ok,
-        "blue" => t.info,
-        "accent" => t.accent,
-        _ => t.fg_muted,
-    }
+    TAG_NAMES.iter().position(|n| *n == name).map_or(t.fg_muted, |ix| t.spectrum[ix])
 }
 
 /// Tags `path` with `tag_name` (one of [`TAG_NAMES`]; other names are accepted and drawn
@@ -410,10 +380,15 @@ fn scan_places() -> Vec<Place> {
     let home = fs_model::home_dir();
     let xdg = xdg_user_dirs(&home);
     let mut places = Vec::new();
-    let git_meta = |path: &Path| path.join(".git").exists().then(|| SharedString::from("git"));
+    // Dotfiles are not counted: the folder does not show them either.
+    let count = |path: &Path| {
+        let shown = |e: &fs::DirEntry| !e.file_name().as_bytes().starts_with(b".");
+        fs::read_dir(path).map(|rd| rd.flatten().filter(shown).count()).unwrap_or(0)
+    };
+    let meta = |count: usize| (count > 0).then(|| SharedString::from(count.to_string()));
 
     if home.is_dir() {
-        places.push(Place { meta: git_meta(&home), path: home.clone(), name: "Home".into(), icon: Icon::Home });
+        places.push(Place { meta: None, path: home.clone(), name: "Home".into(), icon: Icon::Folder });
     }
     let user_dirs = [
         ("DESKTOP", "Desktop", Icon::Folder),
@@ -430,15 +405,16 @@ fn scan_places() -> Vec<Place> {
             continue;
         }
         let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| fallback.to_string());
-        places.push(Place { meta: git_meta(&path), path, name: name.into(), icon });
+        let meta = if key == "DOWNLOAD" { meta(count(&path)) } else { None };
+        places.push(Place { meta, path, name: name.into(), icon });
     }
     let trash = fs_model::trash_dir();
-    let count = fs::read_dir(&trash).map(|rd| rd.count()).unwrap_or(0);
+    let trashed = fs::read_dir(&trash).map(|rd| rd.count()).unwrap_or(0);
     places.push(Place {
         path: trash,
         name: "Trash".into(),
         icon: Icon::Trash,
-        meta: (count > 0).then(|| count.to_string().into()),
+        meta: meta(trashed),
     });
     places.push(Place { path: PathBuf::from("/"), name: "/".into(), icon: Icon::Folder, meta: None });
     places
@@ -556,7 +532,7 @@ fn scan_mounts() -> Vec<Mount> {
         } else if let Some(label) = labels.get(&canonical) {
             label.clone().into()
         } else if mount == Path::new("/") {
-            "root".into()
+            "System".into()
         } else {
             mount.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| device.clone()).into()
         };
@@ -679,12 +655,12 @@ fn save_tags(sb: &SidebarState, cx: &mut Context<FmApp>) {
 
 enum Lead {
     Icon(Icon),
-    /// 8px tag dot.
+    /// 7px tag dot.
     Dot(Hsla),
 }
 
 struct ItemSpec {
-    /// Unique element id, also the flyout hover key.
+    /// Unique element id.
     key: SharedString,
     lead: Lead,
     name: SharedString,
@@ -692,188 +668,104 @@ struct ItemSpec {
     active: bool,
 }
 
-fn hover_changed(app: &mut FmApp, key: &SharedString, hovered: bool, cx: &mut Context<FmApp>) {
-    let sb = &mut app.sidebar;
-    if hovered {
-        sb.hover = Some(key.clone());
-        sb.hover_visible = false;
-        sb.hover_generation += 1;
-        let generation = sb.hover_generation;
-        cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(FLYOUT_DELAY).await;
-            this.update(cx, |this, cx| {
-                if this.sidebar.hover_generation == generation {
-                    this.sidebar.hover_visible = true;
-                    cx.notify();
-                }
-            })
-            .ok();
-        })
-        .detach();
-    } else if sb.hover.as_ref() == Some(key) {
-        sb.hover = None;
-        sb.hover_visible = false;
-        sb.hover_generation += 1;
-        cx.notify();
-    }
-}
+/// Hover group of a sidebar row: its icon brightens with the text.
+const ROW: &str = "sidebar-row";
 
-/// Flyout label to the right of a rail item. Deferred, so it escapes the rail's clipping.
-fn flyout(spec: &ItemSpec, t: &Theme) -> impl IntoElement + use<> {
-    let item_w = theme::SIDEBAR_RAIL_W - 2. * PADDING;
-    let body = div()
-        .absolute()
-        .left(px(item_w + PADDING + 4.))
-        .top(px(2.))
-        .h(px(ITEM_H - 4.))
-        .px(px(8.))
-        .flex()
-        .items_center()
-        .gap(px(10.))
-        .bg(t.surface)
-        .border_1()
-        .border_color(t.line)
-        .rounded(t.radius_control)
-        .shadow(t.shadow_flyout())
-        .font_family(t.font_sans.clone())
-        .text_size(px(12.))
-        .text_color(t.fg)
-        .whitespace_nowrap()
-        .child(spec.name.clone())
-        .when_some(spec.meta.clone(), |d, meta| {
-            d.child(
-                div()
-                    .font_family(t.font_mono.clone())
-                    .text_size(px(10.5))
-                    .text_color(t.fg_muted)
-                    .child(SharedString::from(meta.to_uppercase())),
-            )
-        })
-        .with_animation(
-            spec.key.clone(),
-            Animation::new(Duration::from_millis(theme::DUR_FAST)).with_easing(theme::ease_enter),
-            |d, delta| d.opacity(delta),
-        );
-    deferred(body).with_priority(1)
-}
-
-/// One 28px sidebar row (or a centred rail icon). Callers add the click handlers.
-fn item(spec: ItemSpec, rail: bool, hover: Option<&SharedString>, t: &Theme, cx: &mut Context<FmApp>) -> Stateful<Div> {
-    let hover_bg = t.surface_2;
-    let lead = match spec.lead {
-        Lead::Icon(ic) => icon(ic, 14.).text_color(t.fg_muted).into_any_element(),
-        Lead::Dot(color) => div().size(px(8.)).mx(px(3.)).flex_none().rounded(px(4.)).bg(color).into_any_element(),
-    };
-    let mut row = div()
-        .id(spec.key.clone())
-        .relative()
-        .h(px(ITEM_H))
-        .w_full()
-        .flex()
-        .flex_none()
-        .items_center()
-        .gap(px(10.))
-        .cursor_pointer()
-        .font_family(t.font_sans.clone())
-        .text_size(px(12.5))
-        .text_color(t.fg)
-        .hover(move |s| s.bg(hover_bg));
-    if spec.active {
-        row = row
-            .bg(t.surface_2)
-            .child(div().absolute().left_0().top(px(6.)).bottom(px(6.)).w(px(2.)).bg(t.accent));
-    }
-    if rail {
-        let key = spec.key.clone();
-        let show = hover == Some(&spec.key);
-        row.justify_center()
-            .child(lead)
-            .when(show, |d| d.child(flyout(&spec, t)))
-            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| hover_changed(this, &key, *hovered, cx)))
-    } else {
-        row.px(px(10.))
-            .child(lead)
-            .child(div().flex_1().min_w_0().truncate().child(spec.name))
-            .when_some(spec.meta, |d, meta| d.child(ui::label(meta, cx)))
-    }
-}
-
-fn group_header(text: &'static str, first: bool, rail: bool, cx: &mut Context<FmApp>) -> AnyElement {
-    if rail {
-        // Icon rail: no labels, thin separators between groups.
-        if first {
-            return div().flex_none().into_any_element();
-        }
-        return div().flex_none().py(px(6.)).px(px(6.)).child(ui::hline(cx)).into_any_element();
-    }
-    div().flex_none().pt(px(14.)).px(px(10.)).pb(px(6.)).child(ui::label(text, cx)).into_any_element()
-}
-
-/// Name row, 3px capacity bar and `used/total` readout (SPEC §4.1 "Device").
-fn device(ix: usize, m: &Mount, t: &Theme, cx: &mut Context<FmApp>) -> Stateful<Div> {
-    let fraction = if m.total == 0 { 0. } else { (m.used as f32 / m.total as f32).clamp(0., 1.) };
-    let bar_color = if fraction >= WARN_FRACTION { t.warn } else { t.accent };
-    let hover_bg = t.surface_2;
-    let mut name_row = div()
-        .flex()
-        .items_center()
-        .gap(px(10.))
-        .child(icon(Icon::Disk, 14.).text_color(t.fg_muted))
-        .child(div().flex_1().min_w_0().truncate().child(m.name.clone()));
-    if m.removable {
-        let dev = m.device.clone();
-        name_row = name_row.child(
-            div()
-                .id(("device-eject", ix))
-                .size(px(22.))
-                .flex()
-                .flex_none()
-                .items_center()
-                .justify_center()
-                .rounded(t.radius_control)
-                .cursor_pointer()
-                .hover(move |s| s.bg(hover_bg))
-                .child(icon(Icon::Eject, 13.).text_color(t.fg_muted))
-                .on_click(cx.listener(move |_, _, _, cx| {
-                    // Don't also navigate to the mount point (the row's own click).
-                    cx.stop_propagation();
-                    eject(dev.clone(), cx);
-                })),
-        );
-    }
+/// Frame shared by every row: muted, white on hover, with the tick on the hairline when it is
+/// where you are.
+fn row(key: SharedString, active: bool, t: &Theme, cx: &Context<FmApp>) -> Stateful<Div> {
+    let (hover_bg, strong) = (t.surface, t.fg_strong);
     div()
-        .id(("device", ix))
+        .id(key)
+        .group(ROW)
+        .relative()
+        .min_h(px(ITEM_H))
+        .w_full()
+        .px(px(PAD))
         .flex()
-        .flex_col()
         .flex_none()
-        .gap(px(6.))
-        .px(px(10.))
-        .py(px(6.))
+        .items_center()
+        .gap(px(12.))
         .cursor_pointer()
-        .font_family(t.font_sans.clone())
-        .text_size(px(12.5))
-        .text_color(t.fg)
-        .hover(move |s| s.bg(hover_bg))
-        .child(name_row)
+        .text_color(if active { t.fg_strong } else { t.fg_muted })
+        .hover(move |s| s.bg(hover_bg).text_color(strong))
+        .when(active, |d| d.child(ui::tick(cx)))
+}
+
+fn row_icon(ic: Icon, active: bool, t: &Theme) -> impl IntoElement + use<> {
+    let strong = t.fg_strong;
+    icon(ic, 18.)
+        .text_color(if active { strong } else { t.fg_muted })
+        .group_hover(ROW, move |s| s.text_color(strong))
+}
+
+/// One sidebar row. Callers add the click handlers.
+fn item(spec: ItemSpec, t: &Theme, cx: &Context<FmApp>) -> Stateful<Div> {
+    let lead = match spec.lead {
+        Lead::Icon(ic) => row_icon(ic, spec.active, t).into_any_element(),
+        Lead::Dot(color) => div()
+            .w(px(18.))
+            .flex()
+            .flex_none()
+            .justify_center()
+            .child(div().size(px(7.)).rounded_full().bg(color))
+            .into_any_element(),
+    };
+    row(spec.key, spec.active, t, cx)
+        .child(lead)
+        .child(div().flex_1().min_w_0().truncate().child(spec.name))
+        .when_some(spec.meta, |d, meta| d.child(ui::num(meta, cx).flex_none()))
+}
+
+fn group_header(text: &'static str, cx: &Context<FmApp>) -> Div {
+    div().flex_none().px(px(PAD)).pb(px(6.)).child(ui::label(text, cx))
+}
+
+/// Name over a line lit as far as the drive is full, and the free space on the right.
+fn device(ix: usize, m: &Mount, active: bool, t: &Theme, cx: &mut Context<FmApp>) -> Stateful<Div> {
+    let used = if m.total == 0 { 0. } else { m.used as f32 / m.total as f32 };
+    let free = ui::num(short_size(m.free), cx).flex_none();
+    let meta = if m.removable {
+        // Ejecting takes the place of the number while the pointer is on the row.
+        let (dev, hover_bg) = (m.device.clone(), t.line);
+        div()
+            .relative()
+            .flex_none()
+            .child(free.group_hover(ROW, |s| s.invisible()))
+            .child(
+                div()
+                    .id(("device-eject", ix))
+                    .absolute()
+                    .top(px(-4.))
+                    .right(px(-4.))
+                    .size(px(24.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(t.radius_row)
+                    .invisible()
+                    .group_hover(ROW, |s| s.visible())
+                    .hover(move |s| s.bg(hover_bg))
+                    .child(icon(Icon::Eject, 16.).text_color(t.fg_strong))
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        // Don't also navigate to the mount point (the row's own click).
+                        cx.stop_propagation();
+                        eject(dev.clone(), cx);
+                    })),
+            )
+    } else {
+        free
+    };
+    row(format!("device-{ix}").into(), active, t, cx)
+        .child(row_icon(Icon::Disk, active, t))
         .child(
             div()
-                .flex()
-                .items_center()
-                .gap(px(8.))
-                .child(
-                    div().relative().flex_1().h(px(3.)).bg(t.line).child(
-                        div().absolute().left_0().top_0().bottom_0().w(relative(fraction)).bg(bar_color),
-                    ),
-                )
-                .child(
-                    div()
-                        .flex_none()
-                        .font_family(t.font_mono.clone())
-                        .text_size(px(10.))
-                        .text_color(t.fg_muted)
-                        .child(format!("{}/{}", short_size(m.used), short_size(m.total))),
-                ),
+                .flex_1()
+                .min_w_0()
+                .child(div().truncate().child(m.name.clone()))
+                .child(ui::share_line(used, cx).mt(px(5.))),
         )
+        .child(meta)
 }
 
 /// Left click navigates, middle click opens a new tab.
@@ -899,23 +791,8 @@ struct PinGhost(SharedString);
 
 impl Render for PinGhost {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let t = theme(cx).clone();
-        div()
-            .px(px(10.))
-            .h(px(ITEM_H))
-            .flex()
-            .items_center()
-            .gap(px(8.))
-            .bg(t.surface)
-            .border_1()
-            .border_color(t.accent)
-            .rounded(t.radius_control)
-            .shadow(t.shadow_flyout())
-            .font_family(t.font_sans.clone())
-            .text_size(px(12.5))
-            .text_color(t.fg)
-            .child(icon(Icon::Pin, 14.).text_color(t.fg_muted))
-            .child(self.0.clone())
+        let muted = theme(cx).fg_muted;
+        ui::tip(cx).child(icon(Icon::Pin, 16.).text_color(muted)).child(self.0.clone())
     }
 }
 
@@ -924,19 +801,7 @@ struct PathTip(SharedString);
 
 impl Render for PathTip {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let t = theme(cx).clone();
-        div()
-            .px(px(8.))
-            .py(px(4.))
-            .bg(t.surface)
-            .border_1()
-            .border_color(t.line)
-            .rounded(t.radius_control)
-            .shadow(t.shadow_flyout())
-            .font_family(t.font_mono.clone())
-            .text_size(px(11.))
-            .text_color(t.fg)
-            .child(self.0.clone())
+        ui::tip(cx).child(self.0.clone())
     }
 }
 
@@ -964,74 +829,61 @@ fn pin_dropped(app: &mut FmApp, payload: &crate::file_view::dnd::DragPayload, cx
 }
 
 /// "pinned" header; folders dropped on it are pinned.
-fn pinned_header(rail: bool, t: &Theme, cx: &mut Context<FmApp>) -> AnyElement {
-    if rail {
-        return group_header("pinned", false, rail, cx);
-    }
-    let hover_bg = t.surface_2;
-    div()
+fn pinned_header(t: &Theme, cx: &mut Context<FmApp>) -> AnyElement {
+    let hover_bg = t.surface;
+    group_header("pinned", cx)
         .id("pinned-header")
-        .flex_none()
-        .pt(px(14.))
-        .px(px(10.))
-        .pb(px(6.))
         .drag_over::<crate::file_view::dnd::DragPayload>(move |s, _, _, _| s.bg(hover_bg))
         .on_drop(cx.listener(|this, payload: &crate::file_view::dnd::DragPayload, _, cx| pin_dropped(this, payload, cx)))
-        .child(ui::label("pinned", cx))
         .into_any_element()
 }
 
 /// Drop zone shown while files are dragged: pins the folders dropped on it.
-fn pin_zone(rail: bool, t: &Theme, cx: &mut Context<FmApp>) -> AnyElement {
-    let (hover_bg, accent) = (ui::alpha(t.accent, 0.18), t.accent);
+fn pin_zone(t: &Theme, cx: &mut Context<FmApp>) -> AnyElement {
+    let (hover_bg, strong) = (t.surface_2, t.fg_strong);
     div()
         .id("pin-zone")
         .h(px(ITEM_H))
         .w_full()
         .flex_none()
+        .px(px(PAD))
         .flex()
         .items_center()
-        .justify_center()
-        .gap(px(8.))
-        .border_1()
-        .border_dashed()
-        .border_color(ui::alpha(accent, 0.6))
-        .rounded(t.radius_control)
-        .font_family(t.font_sans.clone())
-        .text_size(px(12.))
-        .text_color(t.fg_muted)
-        .drag_over::<crate::file_view::dnd::DragPayload>(move |s, _, _, _| s.bg(hover_bg).border_color(accent))
+        .gap(px(12.))
+        .text_color(t.fg_subtle)
+        .drag_over::<crate::file_view::dnd::DragPayload>(move |s, _, _, _| s.bg(hover_bg).text_color(strong))
         .on_drop(cx.listener(|this, payload: &crate::file_view::dnd::DragPayload, _, cx| pin_dropped(this, payload, cx)))
-        .child(icon(Icon::Pin, 14.).text_color(t.fg_muted))
-        .when(!rail, |d| d.child("Drop a folder to pin"))
+        .child(icon(Icon::Plus, 18.).text_color(t.fg_subtle))
+        .child(div().flex_1().min_w_0().truncate().child("Drop to pin"))
         .into_any_element()
 }
 
-pub fn render(app: &mut FmApp, window: &mut Window, cx: &mut Context<FmApp>) -> AnyElement {
+pub fn render(app: &mut FmApp, width: f32, cx: &mut Context<FmApp>) -> AnyElement {
     let t = theme(cx).clone();
-    let rail = window.viewport_size().width < px(theme::BREAK_SIDEBAR);
     let cwd = app.cwd().to_path_buf();
     // A context menu open over the sidebar hides the pinned items' path tooltips.
     let menu_open = crate::overlays::menu_open(app);
     let sb = &app.sidebar;
-    let hover = sb.hover.clone().filter(|_| rail && sb.hover_visible);
-    let hover = hover.as_ref();
-    let mut children: Vec<AnyElement> = Vec::new();
+    let section = |children: Vec<AnyElement>| div().flex().flex_col().flex_none().children(children);
 
-    // places — the deepest place containing the cwd is the active one. No place is active when
-    // the cwd is itself pinned (the pinned item takes the highlight) or when a tag view is open.
+    // Where you are: a pinned folder itself, else the deepest place or removable drive that
+    // contains the cwd (a tag view is marked in its own section).
     let pinned_here = sb.pinned.contains(&cwd);
-    let active_place = if pinned_here || fs_model::tag_of(&cwd).is_some() {
-        None
-    } else {
-        sb.places
-            .iter()
-            .enumerate()
-            .filter(|(_, p)| cwd.starts_with(&p.path))
-            .max_by_key(|(_, p)| p.path.components().count())
-            .map(|(ix, _)| ix)
-    };
-    children.push(group_header("places", true, rail, cx));
+    let elsewhere = pinned_here || fs_model::tag_of(&cwd).is_some();
+    let depth = |path: &Path| (!elsewhere && cwd.starts_with(path)).then(|| path.components().count());
+    let place_here = sb.places.iter().enumerate().filter_map(|(ix, p)| Some((depth(&p.path)?, ix))).max();
+    let drive_here = sb
+        .mounts
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| m.shown && m.mount != Path::new("/"))
+        .filter_map(|(ix, m)| Some((depth(&m.mount)?, ix)))
+        .max()
+        .filter(|(drive, _)| place_here.is_none_or(|(place, _)| *drive > place));
+    let active_place = place_here.filter(|_| drive_here.is_none()).map(|(_, ix)| ix);
+    let active_drive = drive_here.map(|(_, ix)| ix);
+
+    let mut places = vec![group_header("places", cx).into_any_element()];
     for (ix, place) in sb.places.iter().enumerate() {
         let spec = ItemSpec {
             key: format!("place-{ix}").into(),
@@ -1040,34 +892,14 @@ pub fn render(app: &mut FmApp, window: &mut Window, cx: &mut Context<FmApp>) -> 
             meta: place.meta.clone(),
             active: active_place == Some(ix),
         };
-        children.push(with_navigation(app, item(spec, rail, hover, &t, cx), &place.path, cx).into_any_element());
+        places.push(with_navigation(app, item(spec, &t, cx), &place.path, cx).into_any_element());
     }
 
-    // devices
-    children.push(group_header("devices", false, rail, cx));
-    for (ix, m) in sb.mounts.iter().enumerate().filter(|(_, m)| m.shown) {
-        let el = if rail {
-            let spec = ItemSpec {
-                key: format!("device-rail-{ix}").into(),
-                lead: Lead::Icon(Icon::Disk),
-                name: m.name.clone(),
-                meta: Some(format!("{}/{}", short_size(m.used), short_size(m.total)).into()),
-                active: false,
-            };
-            item(spec, rail, hover, &t, cx)
-        } else {
-            device(ix, m, &t, cx)
-        };
-        children.push(with_navigation(app, el, &m.mount, cx).into_any_element());
-    }
-
-    // pinned — hidden while empty, except as a drop zone while files are being dragged.
+    // Hidden while empty, except as a drop zone while files are being dragged.
     let dragging = cx.has_active_drag();
+    let mut pinned: Vec<AnyElement> = Vec::new();
     if !sb.pinned.is_empty() || dragging {
-        children.push(pinned_header(rail, &t, cx));
-        if dragging {
-            children.push(pin_zone(rail, &t, cx));
-        }
+        pinned.push(pinned_header(&t, cx));
         for (ix, path) in sb.pinned.iter().enumerate() {
             let spec = ItemSpec {
                 key: format!("pinned-{ix}").into(),
@@ -1078,8 +910,8 @@ pub fn render(app: &mut FmApp, window: &mut Window, cx: &mut Context<FmApp>) -> 
             };
             let (menu_path, drag_path) = (path.clone(), path.clone());
             let (tip, label) = (SharedString::from(fs_model::display_path(path)), spec.name.clone());
-            let accent = t.accent;
-            let el = with_navigation(app, item(spec, rail, hover, &t, cx), path, cx)
+            let over = t.surface_2;
+            let el = with_navigation(app, item(spec, &t, cx), path, cx)
                 .on_mouse_down(
                     MouseButton::Right,
                     cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
@@ -1095,66 +927,82 @@ pub fn render(app: &mut FmApp, window: &mut Window, cx: &mut Context<FmApp>) -> 
                 )
                 // Drag a pinned folder onto another pinned item to reorder.
                 .on_drag(PinDrag(drag_path), move |_, _, _, cx| cx.new(|_| PinGhost(label.clone())))
-                .drag_over::<PinDrag>(move |s, _, _, _| s.bg(ui::alpha(accent, 0.18)))
+                .drag_over::<PinDrag>(move |s, _, _, _| s.bg(over))
                 .on_drop(cx.listener(move |this, drag: &PinDrag, _, cx| move_pin(this, &drag.0, ix, cx)))
-                .when(!rail && !menu_open, |el| el.tooltip(move |_, cx| cx.new(|_| PathTip(tip.clone())).into()));
-            children.push(el.into_any_element());
+                .when(!menu_open, |el| el.tooltip(move |_, cx| cx.new(|_| PathTip(tip.clone())).into()));
+            pinned.push(el.into_any_element());
+        }
+        // After the pins, so that they stay where they were when the drag began.
+        if dragging {
+            pinned.push(pin_zone(&t, cx));
         }
     }
 
-    // tags — palette order first, then any other names alphabetically.
-    if !sb.tags.is_empty() {
-        let mut names: Vec<SharedString> = Vec::new();
-        for tag in &sb.tags {
-            if !names.contains(&tag.name) {
-                names.push(tag.name.clone());
-            }
-        }
-        names.sort_by_key(|n| {
-            (TAG_NAMES.iter().position(|p| *p == n.as_ref()).unwrap_or(TAG_NAMES.len()), n.clone())
-        });
-        children.push(group_header("tags", false, rail, cx));
-        for (ix, name) in names.into_iter().enumerate() {
-            let count = sb.tags.iter().filter(|tag| tag.name == name).count();
-            let location = fs_model::tag_location(&name);
-            let spec = ItemSpec {
-                key: format!("tag-{ix}").into(),
-                lead: Lead::Dot(tag_color(&name, &t)),
-                name: name.clone(),
-                meta: Some(count.to_string().into()),
-                active: fs_model::tag_of(&cwd) == Some(name.as_ref()),
-            };
-            let (hover_bg, drop_name) = (t.surface_2, name.clone());
-            let (middle, click) = (location.clone(), location);
-            // Click opens the tag view; files dropped on a tag get that tag (they are not moved).
-            let el = item(spec, rail, hover, &t, cx)
-                .drag_over::<crate::file_view::dnd::DragPayload>(move |s, _, _, _| s.bg(hover_bg))
-                .on_drop(cx.listener(move |this, payload: &crate::file_view::dnd::DragPayload, _, cx| {
-                    for path in payload.paths.iter() {
-                        add_tag(this, path, &drop_name, cx);
-                    }
-                }))
-                .on_click(cx.listener(move |this, _, _, cx| this.navigate(click.clone(), cx)))
-                .on_mouse_down(
-                    MouseButton::Middle,
-                    cx.listener(move |this, _, _, cx| this.new_tab(Some(middle.clone()), cx)),
-                );
-            children.push(el.into_any_element());
-        }
+    let mut drives = vec![group_header("drives", cx).into_any_element()];
+    for (ix, m) in sb.mounts.iter().enumerate().filter(|(_, m)| m.shown) {
+        let el = device(ix, m, active_drive == Some(ix), &t, cx);
+        drives.push(with_navigation(app, el, &m.mount, cx).into_any_element());
     }
 
+    // The palette always, then any other names from the file alphabetically.
+    let mut names: Vec<SharedString> = TAG_NAMES.iter().map(|n| SharedString::from(*n)).collect();
+    let mut others: Vec<SharedString> = Vec::new();
+    for tag in &sb.tags {
+        if !names.contains(&tag.name) && !others.contains(&tag.name) {
+            others.push(tag.name.clone());
+        }
+    }
+    others.sort();
+    names.extend(others);
+    let mut tags = vec![group_header("tags", cx).into_any_element()];
+    for (ix, name) in names.into_iter().enumerate() {
+        let count = sb.tags.iter().filter(|tag| tag.name == name).count();
+        let location = fs_model::tag_location(&name);
+        let spec = ItemSpec {
+            key: format!("tag-{ix}").into(),
+            lead: Lead::Dot(tag_color(&name, &t)),
+            name: fs_model::tag_label(&name).to_string().into(),
+            meta: (count > 0).then(|| count.to_string().into()),
+            active: fs_model::tag_of(&cwd) == Some(name.as_ref()),
+        };
+        let (over, drop_name) = (t.surface_2, name.clone());
+        let (middle, click) = (location.clone(), location);
+        // Click opens the tag view; files dropped on a tag get that tag (they are not moved).
+        let el = item(spec, &t, cx)
+            .drag_over::<crate::file_view::dnd::DragPayload>(move |s, _, _, _| s.bg(over))
+            .on_drop(cx.listener(move |this, payload: &crate::file_view::dnd::DragPayload, _, cx| {
+                for path in payload.paths.iter() {
+                    add_tag(this, path, &drop_name, cx);
+                }
+            }))
+            .on_click(cx.listener(move |this, _, _, cx| this.navigate(click.clone(), cx)))
+            .on_mouse_down(
+                MouseButton::Middle,
+                cx.listener(move |this, _, _, cx| this.new_tab(Some(middle.clone()), cx)),
+            );
+        tags.push(el.into_any_element());
+    }
+
+    // The hairline is a child of its own under the scrolling rows, so a tick can lie on it.
     div()
-        .id("sidebar")
-        .w(px(if rail { theme::SIDEBAR_RAIL_W } else { theme::SIDEBAR_W }))
+        .relative()
+        .w(px(width))
         .flex_none()
         .h_full()
-        .flex()
-        .flex_col()
-        .p(px(PADDING))
-        .bg(t.surface)
-        .border_r_1()
-        .border_color(t.line)
-        .overflow_y_scroll()
-        .children(children)
+        .child(div().absolute().top_0().bottom_0().right_0().w(px(1.)).bg(t.line))
+        .child(
+            div()
+                .id("sidebar")
+                .size_full()
+                .flex()
+                .flex_col()
+                .gap(px(22.))
+                .py(px(18.))
+                .overflow_y_scroll()
+                .child(section(places))
+                .when(!pinned.is_empty(), |d| d.child(section(pinned)))
+                .child(section(drives))
+                .child(section(tags)),
+        )
         .into_any_element()
 }

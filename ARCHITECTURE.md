@@ -10,7 +10,7 @@ NixOS, no global Rust: everything runs through the shell.
 
     nix-shell --run 'cargo build'          # must stay warning-free in files you own
     nix-shell --run 'cargo clippy'
-    nix-shell --run 'cargo run -- [--theme ash|ink|midnight|moss|lumen] [path]'
+    nix-shell --run 'cargo run -- [--theme lumen|ash] [path]'
 
 `vendor/xattr` + `[patch.crates-io]` exist only to fix a libc incompatibility in a gpui
 dependency — leave them alone.
@@ -71,10 +71,21 @@ window. Each region is a module exposing:
 
 ## Shared kit
 
-- `theme.rs` — `Theme` global (5 themes), layout constants, `DUR_*`, easing fns
-  (`ease_standard/enter/exit`), shadows (`t.shadow_overlay()` …), `t.scrim()`.
-- `ui.rs` — `label` (mono 10.5 caps muted), `mono`, `keycap`, `icon_button`, `button`
-  (`ButtonKind::{Primary,Secondary,Ghost}`), `hline`, `alpha(color, a)`.
+- `theme.rs` — `Theme` global (Lumen and Ash; they differ in colours only), text sizes
+  `TEXT_*`, `columns(width, picking)` (which side columns a window shows, and how wide),
+  `DUR_*`, easing fns (`ease_standard/enter/exit`), `t.scrim()`. Colour roles: `fg_strong`
+  (titles, the current item), `fg`, `fg_muted`, `fg_subtle` (meta, labels); `line` (hairlines,
+  selected rows), `frame` (borders of controls and popups), `line_strong` (hovered or focused
+  borders); `accent` is light, not a text colour. `t.spectrum` (violet, blue, teal, amber,
+  coral) is only for tags, git marks, shares of a whole and the loading line, never for a
+  state, a button or text. Corners: `radius_sm` 5, `radius_row` 8, `radius_control` 10,
+  `radius_panel` 14. No shadows. Font weights 400 and 500 only.
+- `ui.rs` — text: `label` (mono 11 caps), `title` (26), `small` (13), `num` / `mono` (12),
+  `link`; `keycap`, `key_hint`; `button` (40 high) and `button_small` (32) with
+  `ButtonKind::{Primary,Secondary,Ghost}`; `icon_button` (34), `icon_button_sized`,
+  `icon_toggle` (stays lit); `field` (frame of a text field); `tick` (the light on the current
+  row's edge), `share_line` / `share_fill` (a line lit as far as a fraction), `lit_edge` (lit
+  top of a card), `tip` (small floating box); `hline`, `alpha(color, a)`.
 - `icons.rs` — `icon(Icon::Folder, 14.).text_color(t.fg_muted)`; `FileType::icon()`.
 - `fs_model.rs` — `Entry`, `FileType`, `read_dir`, `SortSpec`, `format_size`, `format_mtime`,
   `format_perms`, `display_path` (`~/…`), `expand_path`, `home_dir`, `trash_dir`.

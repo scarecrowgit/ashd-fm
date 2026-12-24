@@ -72,7 +72,7 @@ fn block(ic: Icon, title: impl Into<SharedString>, body: AnyElement, buttons: Ve
                 .max_w(px(440.))
                 .font_family(t.font_sans.clone())
                 .text_size(px(14.))
-                .font_weight(FontWeight::SEMIBOLD)
+                .font_weight(FontWeight::MEDIUM)
                 .text_color(t.fg)
                 .text_center()
                 .child(title.into()),

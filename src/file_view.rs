@@ -639,10 +639,9 @@ fn selection_bar(app: &FmApp, cx: &mut Context<FmApp>) -> AnyElement {
         .border_1()
         .border_color(t.accent)
         .rounded(t.radius_control)
-        .shadow(t.shadow_overlay())
         .occlude()
         .child(ui::mono(format!("{} selected", tab.selected.len()), cx).flex_none().text_color(t.accent))
-        .child(ui::mono(fs_model::format_size(tab.selected_size()), cx).flex_none().text_color(t.fg_muted))
+        .child(ui::mono(tab.selected_files_size().map(fs_model::format_size).unwrap_or_default(), cx).flex_none().text_color(t.fg_muted))
         .child(div().flex_1())
         .child(
             div()
@@ -705,9 +704,8 @@ pub fn render(app: &mut FmApp, window: &mut Window, cx: &mut Context<FmApp>) -> 
     let width = match app.files.width.get() {
         w if w > 0. => w,
         _ => {
-            let viewport = f32::from(window.viewport_size().width);
-            let preview = if app.show_preview && viewport >= theme::BREAK_PREVIEW { theme::PREVIEW_W } else { 0. };
-            viewport - 2. - theme::SIDEBAR_W - preview
+            let columns = app.columns(window);
+            f32::from(window.viewport_size().width) - columns.sidebar.unwrap_or(0.) - columns.pane.unwrap_or(0.)
         }
     };
     app.files.grid_columns = grid_columns_for(width);

@@ -125,6 +125,10 @@ pub fn render(app: &mut FmApp, window: &mut Window, cx: &mut Context<FmApp>) -> 
     let forward = nav_button("nav-forward", Icon::ChevronRight, app.can_go_forward(), cx)
         .on_click(cx.listener(|app, _, _, cx| app.go_forward(cx)));
 
+    let columns = app.columns(window);
+    let main = f32::from(window.viewport_size().width) - columns.sidebar.unwrap_or(0.) - columns.pane.unwrap_or(0.);
+    let narrow = main < 560.;
+
     div()
         .h(px(theme::TOOLBAR_H))
         .flex_none()
@@ -134,12 +138,12 @@ pub fn render(app: &mut FmApp, window: &mut Window, cx: &mut Context<FmApp>) -> 
         .px(px(12.))
         .border_b_1()
         .border_color(t.line)
-        .child(back)
-        .child(forward)
+        // A narrow column keeps what has no key of its own in sight.
+        .when(!narrow, |d| d.child(back).child(forward))
         .child(path::render(app, window, cx))
         .child(search::render(app, window, cx))
         .child(view_toggle(app, cx))
-        .child(quicklook_button(app, cx))
+        .when(!narrow, |d| d.child(quicklook_button(app, cx)))
         .child(sort::render(app, window, cx))
         .into_any_element()
 }

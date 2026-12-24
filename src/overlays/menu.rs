@@ -41,8 +41,8 @@ const EDGE: f32 = 4.;
 /// How far a submenu overlaps its parent.
 const SUB_OVERLAP: f32 = 6.;
 
-/// Tag names with their colour token (resolved against the theme when drawn).
-const TAGS: [&str; 5] = ["red", "yellow", "green", "blue", "accent"];
+/// Stored tag names (see `sidebar::TAG_NAMES`), in display order.
+const TAGS: [&str; 5] = crate::sidebar::TAG_NAMES;
 
 // ── model ────────────────────────────────────────────────────────────────────
 
@@ -301,7 +301,7 @@ fn sub_rows(menu: &Menu, kind: SubKind) -> Vec<Row> {
             .enumerate()
             .map(|(ix, name)| {
                 let on = menu.applied_tags.contains(name);
-                Row::Item(Item::new(Icon::Tag, *name, Cmd::ToggleTag(name)).lead(Lead::Dot(ix)).checked(on))
+                Row::Item(Item::new(Icon::Tag, fs_model::tag_label(name), Cmd::ToggleTag(name)).lead(Lead::Dot(ix)).checked(on))
             })
             .collect(),
         SubKind::OpenWith => {
@@ -910,7 +910,7 @@ fn panel(
     cx: &mut Context<FmApp>,
 ) -> Div {
     let t = theme(cx).clone();
-    let tag_colors = [t.err, t.warn, t.ok, t.info, t.accent];
+    let tag_colors = t.spectrum;
     let mut body = div().p(px(4.)).flex().flex_col();
     if let Some(header) = header {
         body = body.child(
@@ -955,7 +955,7 @@ fn panel(
             .flex()
             .items_center()
             .gap(px(10.))
-            .rounded(t.radius_control)
+            .rounded(t.radius_row)
             .text_size(px(12.5))
             .text_color(if item.destructive { t.err } else { t.fg })
             .when(highlight == Some(ix), |d| d.bg(t.surface_2))
@@ -986,9 +986,8 @@ fn panel(
         .w(px(width))
         .bg(t.surface)
         .border_1()
-        .border_color(t.line)
-        .rounded(t.radius_panel)
-        .shadow(t.shadow_overlay())
+        .border_color(t.frame)
+        .rounded(t.radius_control)
         .occlude()
         // Clicks inside the menu are not "outside" clicks.
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())

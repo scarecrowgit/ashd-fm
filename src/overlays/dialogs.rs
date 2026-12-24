@@ -191,7 +191,7 @@ pub(super) fn render_conflict(app: &FmApp, _window: &mut Window, cx: &mut Contex
         div()
             .truncate()
             .text_size(px(15.))
-            .font_weight(FontWeight::SEMIBOLD)
+            .font_weight(FontWeight::MEDIUM)
             .child(format!("{} already exists", conflict.dst.name))
             .into_any_element()
     };
@@ -315,7 +315,7 @@ pub(super) fn render_confirm(app: &FmApp, cx: &mut Context<FmApp>) -> Option<Any
         .child(
             div()
                 .text_size(px(15.))
-                .font_weight(FontWeight::SEMIBOLD)
+                .font_weight(FontWeight::MEDIUM)
                 .child(format!("Delete {} permanently?", ops::plural(paths.len() as u64, "item"))),
         )
         .child(names)
@@ -462,7 +462,7 @@ pub(super) fn render_properties(app: &FmApp, cx: &mut Context<FmApp>) -> Option<
     }
 
     let dialog = dialog_box(440., cx)
-        .child(div().truncate().text_size(px(15.)).font_weight(FontWeight::SEMIBOLD).child(properties.name.clone()))
+        .child(div().truncate().text_size(px(15.)).font_weight(FontWeight::MEDIUM).child(properties.name.clone()))
         .child(rows)
         .child(
             div().flex().justify_end().child(

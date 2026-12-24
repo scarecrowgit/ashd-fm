@@ -136,8 +136,10 @@ impl Tab {
         }
     }
 
-    pub fn selected_size(&self) -> u64 {
-        self.entries.iter().filter(|e| self.selected.contains(&e.path)).map(|e| e.size).sum()
+    /// Bytes in the multi-selection, or `None` when a folder is in it: how much is inside a
+    /// folder is not known, and a sum without it would be wrong.
+    pub fn selected_files_size(&self) -> Option<u64> {
+        self.entries.iter().filter(|e| self.selected.contains(&e.path)).map(|e| (!e.is_dir).then_some(e.size)).sum()
     }
 
     /// Rebuild `visible`, keeping the cursor on the same entry when possible.
@@ -171,7 +173,7 @@ pub struct FmApp {
     pub view_mode: ViewMode,
     pub sort: SortSpec,
     pub show_hidden: bool,
-    /// Preview pane toggle (`z`); it also auto-collapses below `BREAK_PREVIEW`.
+    /// Preview pane toggle (`z`); narrow windows hide the pane anyway (`theme::columns`).
     pub show_preview: bool,
 
     pub sidebar: SidebarState,
@@ -264,6 +266,15 @@ impl FmApp {
     /// Give keyboard focus back to the file list (call after closing any text field/overlay).
     pub fn focus_list(&self, window: &mut Window) {
         self.focus.focus(window);
+    }
+
+    /// The side columns shown now, for this window width and the preview toggle.
+    pub fn columns(&self, window: &Window) -> theme::Columns {
+        let mut columns = theme::columns(f32::from(window.viewport_size().width), self.picker.is_some());
+        if !self.show_preview {
+            columns.pane = None;
+        }
+        columns
     }
 
     // ── navigation ───────────────────────────────────────────────────────────
@@ -654,8 +665,7 @@ impl FmApp {
 impl Render for FmApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = theme(cx).clone();
-        let width = window.viewport_size().width;
-        let show_preview = self.show_preview && width >= px(theme::BREAK_PREVIEW);
+        let columns = self.columns(window);
 
         let mut key_context = KeyContext::new_with_defaults();
         key_context.add("Fm");
@@ -672,17 +682,19 @@ impl Render for FmApp {
             .flex()
             .flex_1()
             .min_h_0()
-            .child(sidebar::render(self, window, cx))
+            .when_some(columns.sidebar, |d, width| d.child(sidebar::render(self, width, cx)))
             .child(
                 div()
                     .flex()
                     .flex_col()
                     .flex_1()
                     .min_w_0()
+                    .overflow_hidden()
+                    .children(chrome::tabs(self, window, cx))
                     .child(toolbar::render(self, window, cx))
                     .child(file_view::render(self, window, cx)),
             )
-            .when(show_preview, |d| d.child(preview::render(self, window, cx)));
+            .when_some(columns.pane, |d, width| d.child(preview::render(self, width, cx)));
 
         div()
             .id("fm-root")
@@ -694,14 +706,11 @@ impl Render for FmApp {
             .flex()
             .flex_col()
             .overflow_hidden()
-            .bg(t.surface_2)
-            .border_1()
-            .border_color(if window.is_window_active() { t.accent } else { t.frame })
-            .rounded(t.radius_window)
+            .bg(t.bg)
             .text_color(t.fg)
             .font_family(t.font_sans.clone())
-            .text_size(px(13.))
-            .line_height(px(20.))
+            .text_size(px(theme::TEXT_BASE))
+            .line_height(px(21.))
             // shell
             .on_action(cx.listener(|this, _: &Open, _, cx| {
                 if !quicklook::open_primary(this, cx) && !picker::on_open_selection(this, cx) {
@@ -791,10 +800,8 @@ impl Render for FmApp {
             .on_action(cx.listener(ops::act_new_folder))
             .on_action(cx.listener(overlays::act_key_hints))
             // layout
-            .child(chrome::tabs(self, window, cx))
             .child(body)
-            .child(chrome::footer(self, window, cx))
-            .child(if self.picker.is_some() { picker::render(self, window, cx) } else { chrome::hint_bar(self, window, cx) })
+            .child(if self.picker.is_some() { picker::render(self, window, cx) } else { chrome::footer(self, window, cx) })
             // layers above the window content, bottom to top
             .children(quicklook::render(self, window, cx))
             .children(overlays::render(self, window, cx))

@@ -29,7 +29,7 @@ use crate::{
     icons::{Icon, icon},
     preview_content::{self, ArchiveEntry, FolderGit, Line, PreviewBody, PreviewData, Syn},
     theme::{self, Theme, theme},
-    ui::{ButtonKind, button, label},
+    ui::{ButtonKind, button_small, label},
 };
 
 /// Rows shown before "+ N more".
@@ -38,7 +38,9 @@ const ARCHIVE_ROWS: usize = 14;
 const TEXT_LINES: usize = 60;
 const MODIFIED_ROWS: usize = 6;
 /// Content width: pane − left line − 2 × padding.
-const INNER_W: f32 = theme::PREVIEW_W - 1. - 2. * PAD;
+fn inner_width(pane: f32) -> f32 {
+    pane - 1. - 2. * PAD
+}
 const PAD: f32 = 16.;
 const IMAGE_MAX_H: f32 = 220.;
 /// Images larger than this are described but not decoded for the pane.
@@ -142,11 +144,11 @@ pub fn is_extracting(app: &FmApp, archive: &Path) -> bool {
     app.preview.extracting.as_deref() == Some(archive)
 }
 
-pub fn render(app: &mut FmApp, _window: &mut Window, cx: &mut Context<FmApp>) -> AnyElement {
+pub fn render(app: &mut FmApp, pane_width: f32, cx: &mut Context<FmApp>) -> AnyElement {
     let t = theme(cx).clone();
     let pane = div()
         .id("preview-pane")
-        .w(px(theme::PREVIEW_W))
+        .w(px(pane_width))
         .flex_none()
         .h_full()
         .flex()
@@ -189,7 +191,7 @@ pub fn render(app: &mut FmApp, _window: &mut Window, cx: &mut Context<FmApp>) ->
         PreviewBody::Text { lines, truncated } => text_body(lines, *truncated, data.entry.size == 0, &t, cx),
         PreviewBody::Markdown { source_lines, .. } => text_body(source_lines, false, data.entry.size == 0, &t, cx),
         PreviewBody::Image { path, width, height, meta, .. } => {
-            image_body(path, *width, *height, data.entry.size, meta, &t)
+            image_body(path, *width, *height, data.entry.size, meta, inner_width(pane_width), &t)
         }
         PreviewBody::Archive { summary, entries, .. } => archive_body(app, &data.entry, summary, entries, &t, cx),
         PreviewBody::Other { meta } => meta_grid(meta, &t),
@@ -386,10 +388,11 @@ fn image_body(
     height: u32,
     file_size: u64,
     meta: &[(SharedString, SharedString)],
+    inner_width: f32,
     t: &Theme,
 ) -> Div {
     // The box hugs the image's aspect ratio when the header told us the size.
-    let box_w = INNER_W - 2.;
+    let box_w = inner_width - 2.;
     let box_h = if width > 0 && height > 0 {
         (box_w * height as f32 / width as f32).clamp(48., IMAGE_MAX_H)
     } else {
@@ -454,9 +457,9 @@ fn archive_body(
     }
 
     let busy = is_extracting(app, &entry.path);
-    let small = |b: gpui::Stateful<Div>| b.h(px(26.)).text_size(px(11.5));
+    let small = |b: gpui::Stateful<Div>| b.h(px(28.));
     let mut extract =
-        small(button("preview-extract", if busy { "Extracting…" } else { "Extract here" }, ButtonKind::Primary, cx));
+        small(button_small("preview-extract", if busy { "Extracting…" } else { "Extract here" }, ButtonKind::Primary, cx));
     if busy || app.preview.extracting.is_some() {
         extract = extract.opacity(0.6).cursor_default();
     } else {
@@ -464,7 +467,7 @@ fn archive_body(
         extract = extract.on_click(cx.listener(move |this, _, _, cx| extract_here(this, archive.clone(), cx)));
     }
     // Browse: placeholder — browsing inside archives is not implemented yet.
-    let browse = small(button("preview-browse", "Browse", ButtonKind::Secondary, cx));
+    let browse = small(button_small("preview-browse", "Browse", ButtonKind::Secondary, cx));
     col = col.child(div().flex().gap(px(6.)).mt(px(10.)).child(extract).child(browse));
 
     if let Some((_, message)) = app.preview.extract_error.as_ref().filter(|(path, _)| *path == entry.path) {

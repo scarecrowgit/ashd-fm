@@ -25,7 +25,7 @@ icons! {
     Home => "home", Disk => "disk", Archive => "archive", Link => "link", Download => "download",
     Tag => "tag", Copy => "copy", Move => "move", Pencil => "pencil", Info => "info",
     Check => "check", Video => "video", Refresh => "refresh", GitBranch => "git_branch",
-    Lock => "lock",
+    Lock => "lock", Cut => "cut", TextLines => "text_lines", Window => "window", More => "more",
 }
 
 /// An icon element of `size` px. Colour it with `.text_color(..)`; it does not inherit.

@@ -50,7 +50,7 @@ const NAV_SIZE: f32 = 44.;
 const NAV_GAP: f32 = 18.;
 const NAV_EDGE_FULL: f32 = 28.;
 
-const ENTER_MS: u64 = theme::DUR_FLYOUT;
+const ENTER_MS: u64 = theme::DUR_FAST;
 const EXIT_MS: u64 = 100;
 const SCRIM_MS: u64 = theme::DUR_FAST;
 const FULL_MS: u64 = theme::DUR_BASE;
@@ -560,7 +560,6 @@ pub fn render(app: &mut FmApp, window: &mut Window, cx: &mut Context<FmApp>) -> 
         .border_1()
         .border_color(t.accent)
         .rounded(t.radius_panel)
-        .shadow(t.shadow_quicklook())
         .opacity(opacity)
         .child(header)
         .child(body)
@@ -827,9 +826,9 @@ fn markdown_body(blocks: &[MdBlock], ql: &QuickLookState, t: &Theme) -> AnyEleme
         let gap = |normal: f32| px(if first { 0. } else { normal });
         let el = match block {
             MdBlock::Heading { level: 1, text, .. } => {
-                sans(30., FontWeight::SEMIBOLD).line_height(relative(1.25)).mt(gap(24.)).child(text.clone())
+                sans(30., FontWeight::MEDIUM).line_height(relative(1.25)).mt(gap(24.)).child(text.clone())
             }
-            MdBlock::Heading { level: 2, text, .. } => sans(17., FontWeight::SEMIBOLD)
+            MdBlock::Heading { level: 2, text, .. } => sans(17., FontWeight::MEDIUM)
                 .line_height(relative(1.4))
                 .mt(gap(26.))
                 .pb(px(6.))
@@ -837,7 +836,7 @@ fn markdown_body(blocks: &[MdBlock], ql: &QuickLookState, t: &Theme) -> AnyEleme
                 .border_color(t.line)
                 .child(text.clone()),
             MdBlock::Heading { text, .. } => {
-                sans(14., FontWeight::SEMIBOLD).line_height(relative(1.5)).mt(gap(20.)).child(text.clone())
+                sans(14., FontWeight::MEDIUM).line_height(relative(1.5)).mt(gap(20.)).child(text.clone())
             }
             MdBlock::Paragraph { text, .. } => {
                 sans(14., FontWeight::NORMAL).line_height(relative(1.6)).mt(gap(14.)).child(text.clone())

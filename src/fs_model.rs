@@ -303,10 +303,23 @@ pub fn tag_of(path: &Path) -> Option<&str> {
     path.to_str()?.strip_prefix(TAG_SCHEME)
 }
 
-/// `/home/me/src/dots` → `~/src/dots`; a tag view → `Tags › red`.
+/// What a tag is called on screen. The stored names predate the colours: they are what the
+/// `tags` config file and `tag://` locations use, so they stay.
+pub fn tag_label(name: &str) -> &str {
+    match name {
+        "accent" => "Violet",
+        "blue" => "Blue",
+        "green" => "Teal",
+        "yellow" => "Amber",
+        "red" => "Coral",
+        other => other,
+    }
+}
+
+/// `/home/me/src/dots` → `~/src/dots`; a tag view → `Tags › Coral`.
 pub fn display_path(path: &Path) -> String {
     if let Some(tag) = tag_of(path) {
-        return format!("Tags › {tag}");
+        return format!("Tags › {}", tag_label(tag));
     }
     let home = home_dir();
     match path.strip_prefix(&home) {
@@ -331,7 +344,7 @@ pub fn expand_path(input: &str) -> PathBuf {
 /// Last path component for tab titles (`/` for the root, `~` for home).
 pub fn short_name(path: &Path) -> String {
     if let Some(tag) = tag_of(path) {
-        return tag.to_string();
+        return tag_label(tag).to_string();
     }
     if path == home_dir() {
         return "~".into();

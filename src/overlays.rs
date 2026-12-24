@@ -28,7 +28,7 @@ use crate::{
     ops::{self, Job, JobState, TransferKind, UndoOp},
     text_input::TextInput,
     theme::{self, ease_enter, theme},
-    ui::{ButtonKind, button, icon_button_sized, keycap, label},
+    ui::{ButtonKind, button, button_small, icon_button_sized, keycap, label},
 };
 
 actions!(
@@ -74,8 +74,10 @@ pub fn bind_keys(cx: &mut App) {
 /// A job must run this long before the jobs panel shows it (small pastes never flash it).
 pub const JOB_PANEL_DELAY: Duration = Duration::from_millis(300);
 
-/// Distance of the toast from the window bottom: status footer + hint bar + 12.
-const TOAST_BOTTOM: f32 = theme::FOOTER_H + theme::HINTBAR_H + 12.;
+/// Distance of the toast from the bottom of the window: 12 above the footer (or picker bar).
+fn toast_bottom(app: &FmApp) -> f32 {
+    12. + if app.picker.is_some() { crate::picker::BAR_H } else { theme::FOOTER_H }
+}
 
 /// What was right-clicked.
 #[derive(Clone, Debug)]
@@ -90,7 +92,7 @@ pub enum MenuTarget {
     Pinned(PathBuf),
 }
 
-/// A message above the status bar.
+/// A message above the footer.
 pub struct Toast {
     pub text: SharedString,
     /// Failure: info icon in `err` instead of the check in `ok`.
@@ -213,7 +215,6 @@ fn dialog_surface(width: f32, cx: &App) -> Div {
         .border_1()
         .border_color(t.line)
         .rounded(t.radius_panel)
-        .shadow(t.shadow_overlay())
         .occlude()
 }
 
@@ -363,8 +364,9 @@ pub fn toast_error(app: &mut FmApp, text: impl Into<SharedString>, cx: &mut Cont
 
 fn render_toast(app: &FmApp, cx: &mut Context<FmApp>) -> Option<AnyElement> {
     let (seq, toast) = app.overlays.toast.as_ref()?;
+    let bottom = toast_bottom(app);
     let t = theme(cx).clone();
-    let (mark, mark_color) = if toast.error { (Icon::Info, t.err) } else { (Icon::Check, t.ok) };
+    let (mark, mark_color) = if toast.error { (Icon::Info, t.fg_strong) } else { (Icon::Check, t.fg_muted) };
 
     let mut bar = div()
         .occlude()
@@ -376,13 +378,12 @@ fn render_toast(app: &FmApp, cx: &mut Context<FmApp>) -> Option<AnyElement> {
         .gap(px(12.))
         .bg(t.surface)
         .border_1()
-        .border_color(t.line)
+        .border_color(t.frame)
         .rounded(t.radius_panel)
-        .shadow(t.shadow_overlay())
         .child(icon(mark, 14.).text_color(mark_color))
         .child(div().min_w_0().truncate().text_size(px(12.5)).text_color(t.fg).child(toast.text.clone()));
     if toast.open.is_some() {
-        bar = bar.child(button("toast-open", "Open", ButtonKind::Ghost, cx).h(px(28.)).on_click(cx.listener(
+        bar = bar.child(button_small("toast-open", "Open", ButtonKind::Ghost, cx).h(px(28.)).on_click(cx.listener(
             |app, _, _, cx| {
                 if let Some((_, Toast { open: Some((dir, item)), .. })) = app.overlays.toast.take() {
                     if app.cwd() != dir {
@@ -397,7 +398,7 @@ fn render_toast(app: &FmApp, cx: &mut Context<FmApp>) -> Option<AnyElement> {
         )));
     }
     if toast.undo.is_some() {
-        bar = bar.child(button("toast-undo", "Undo", ButtonKind::Ghost, cx).h(px(28.)).on_click(cx.listener(
+        bar = bar.child(button_small("toast-undo", "Undo", ButtonKind::Ghost, cx).h(px(28.)).on_click(cx.listener(
             |app, _, _, cx| {
                 if let Some((_, Toast { undo: Some(op), .. })) = app.overlays.toast.take() {
                     ops::undo(app, op, cx);
@@ -416,14 +417,14 @@ fn render_toast(app: &FmApp, cx: &mut Context<FmApp>) -> Option<AnyElement> {
             .absolute()
             .left_0()
             .right_0()
-            .bottom(px(TOAST_BOTTOM))
+            .bottom(px(bottom))
             .flex()
             .justify_center()
             .child(bar)
             .with_animation(
                 ("toast", *seq),
-                Animation::new(Duration::from_millis(theme::DUR_FLYOUT)).with_easing(ease_enter),
-                |el, delta| el.opacity(delta).bottom(px(TOAST_BOTTOM - 8. * (1. - delta))),
+                Animation::new(Duration::from_millis(theme::DUR_FAST)).with_easing(ease_enter),
+                move |el, delta| el.opacity(delta).bottom(px(bottom - 8. * (1. - delta))),
             )
             .into_any_element(),
     )
@@ -431,7 +432,8 @@ fn render_toast(app: &FmApp, cx: &mut Context<FmApp>) -> Option<AnyElement> {
 
 // ── jobs panel ───────────────────────────────────────────────────────────────
 
-fn panel_jobs(app: &FmApp) -> impl Iterator<Item = &Job> {
+/// Jobs worth showing: not finished, and running for longer than a blink.
+pub fn panel_jobs(app: &FmApp) -> impl Iterator<Item = &Job> {
     app.ops.jobs.iter().filter(|j| !j.is_finished() && j.started.elapsed() >= JOB_PANEL_DELAY)
 }
 
@@ -454,7 +456,7 @@ fn truncate_middle(text: &str, max: usize) -> String {
 }
 
 /// `12 s left`, `1 min 40 s left`, `2 h 5 min left`.
-fn format_eta(eta: Duration) -> String {
+pub fn format_eta(eta: Duration) -> String {
     let secs = eta.as_secs().max(1);
     if secs < 60 {
         format!("{secs} s left")
@@ -529,7 +531,7 @@ fn render_jobs(app: &FmApp, cx: &mut Context<FmApp>) -> Option<AnyElement> {
                                 .min_w_0()
                                 .truncate()
                                 .text_size(px(13.))
-                                .font_weight(FontWeight::SEMIBOLD)
+                                .font_weight(FontWeight::MEDIUM)
                                 .child(job.title.clone()),
                         )
                         .child(
@@ -560,16 +562,15 @@ fn render_jobs(app: &FmApp, cx: &mut Context<FmApp>) -> Option<AnyElement> {
     Some(
         div()
             .absolute()
-            .top(px(theme::TABS_H + 6.))
+            .top(px(12.))
             .right(px(12.))
             .w(px(520.))
             .max_w(relative(0.94))
             .occlude()
             .bg(t.surface)
             .border_1()
-            .border_color(t.line)
+            .border_color(t.frame)
             .rounded(t.radius_panel)
-            .shadow(t.shadow_overlay())
             .child(
                 div()
                     .px(px(18.))
@@ -586,7 +587,7 @@ fn render_jobs(app: &FmApp, cx: &mut Context<FmApp>) -> Option<AnyElement> {
                             .border_b_1()
                             .border_color(t.line)
                             .child(
-                                div().text_size(px(15.)).font_weight(FontWeight::SEMIBOLD).child("Operations"),
+                                div().text_size(px(15.)).font_weight(FontWeight::MEDIUM).child("Operations"),
                             )
                             .child(label(ops::plural(count as u64, "job"), cx)),
                     )
