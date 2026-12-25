@@ -615,8 +615,11 @@ fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
 /// Put the folder `from` where the file `to` is. The file is gone then.
 fn rename_over_file(from: &Path, to: &Path) -> io::Result<()> {
     match rename_with(from, to, libc::RENAME_EXCHANGE) {
-        // The file has the name of the folder now.
-        Ok(()) => fs::remove_file(from),
+        // The file has the name of the folder now. Should it not go, it is swept later.
+        Ok(()) => {
+            let _ = fs::remove_file(from);
+            Ok(())
+        }
         Err(e) if no_such_rename(&e) => fs::remove_file(to).and_then(|()| rename_new(from, to)),
         Err(e) => Err(e),
     }
@@ -975,6 +978,8 @@ impl<'a> Engine<'a> {
                 }
                 Err(Placing::Taken) if replace => {}
                 Err(Placing::Taken) => return Err(Hit::Taken(None)),
+                // A copy of ours is made beside its place: no second copy for it.
+                Err(Placing::OtherDisk) if !count => return Err(Hit::Stop(fail(dst, io::ErrorKind::CrossesDevices.into()))),
                 Err(Placing::OtherDisk) => {
                     return match self.copy_beside(src, dst)? {
                         Some(part) => self.finish(Pending { part, source: Some(src.to_path_buf()) }, dst, replace),
