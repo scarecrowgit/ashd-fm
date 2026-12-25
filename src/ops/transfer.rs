@@ -1224,7 +1224,12 @@ pub fn move_back(pairs: &[(PathBuf, PathBuf)]) -> Result<usize, String> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::VecDeque;
+    use std::{
+        cell::RefCell,
+        collections::VecDeque,
+        rc::Rc,
+        sync::{Arc, Mutex},
+    };
 
     use super::*;
 
@@ -1233,11 +1238,26 @@ mod tests {
         conflicts: Vec<ConflictInfo>,
         totals: (u64, u64),
         last: (u64, u64),
+        /// Called with every progress report: a look at the folder while the job is at work.
+        watch: Option<Box<dyn FnMut(u64, u64)>>,
     }
 
     impl TestHost {
         fn new(replies: Vec<Reply>) -> Self {
-            TestHost { replies: replies.into(), conflicts: Vec::new(), totals: (0, 0), last: (0, 0) }
+            TestHost { replies: replies.into(), conflicts: Vec::new(), totals: (0, 0), last: (0, 0), watch: None }
+        }
+
+        /// Call `f` once, when the first bytes of the job are written.
+        fn under_way(mut self, f: impl FnOnce() + 'static) -> Self {
+            let mut f = Some(f);
+            self.watch = Some(Box::new(move |bytes, _| {
+                if bytes > 0
+                    && let Some(f) = f.take()
+                {
+                    f()
+                }
+            }));
+            self
         }
     }
 
@@ -1247,6 +1267,9 @@ mod tests {
         }
         fn progress(&mut self, bytes: u64, files: u64) {
             self.last = (bytes, files);
+            if let Some(watch) = self.watch.as_mut() {
+                watch(bytes, files);
+            }
         }
         fn conflict(&mut self, conflict: ConflictInfo) -> Option<Reply> {
             self.conflicts.push(conflict);
@@ -1282,6 +1305,51 @@ mod tests {
             fs::write(&p, content).unwrap();
             p
         }
+        /// A file of several chunks: a job can be caught in the middle of it.
+        fn big(&self, rel: &str) -> PathBuf {
+            let p = self.path(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(&p, big_bytes()).unwrap();
+            p
+        }
+    }
+
+    fn big_bytes() -> Vec<u8> {
+        (0..CHUNK * 4 + 7).map(|i| (i % 251) as u8).collect()
+    }
+
+    /// Every name in `dir`, sorted.
+    fn names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> =
+            fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        names.sort();
+        names
+    }
+
+    /// What a listing shows of `dir`, and anyone who looks for a file by its name finds.
+    fn shown(dir: &Path) -> Vec<String> {
+        names(dir).into_iter().filter(|name| !is_ours(OsStr::new(name))).collect()
+    }
+
+    /// The names of ours in `dir`.
+    fn ours(dir: &Path) -> Vec<String> {
+        names(dir).into_iter().filter(|name| is_ours(OsStr::new(name))).collect()
+    }
+
+    /// Wait for the background to be done with `gone`.
+    fn until(what: &str, gone: impl Fn() -> bool) {
+        for _ in 0..200 {
+            if gone() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("{what}");
+    }
+
+    fn is_root() -> bool {
+        // SAFETY: geteuid has no preconditions.
+        unsafe { libc::geteuid() == 0 }
     }
 
     impl Drop for Scratch {
@@ -1470,7 +1538,11 @@ mod tests {
         assert_eq!(fs::read_to_string(dest.join("d.txt")).unwrap(), "new");
         assert_eq!((out.skipped, out.replaced, out.items), (1, 1, 3));
         assert_eq!(out.created, vec![dest.join("fresh.txt"), dest.join("c (1).txt")]);
-        assert!(!dest.join(".d.txt.fm-part").exists());
+        // The old d.txt is kept for Undo, and for no longer than that.
+        assert!(out.undoable);
+        assert_eq!(ours(&dest).len(), 1);
+        drop(out);
+        assert_eq!(ours(&dest), Vec::<String>::new());
     }
 
     #[test]
@@ -1506,6 +1578,9 @@ mod tests {
         let mut host = TestHost::new(vec![reply(Resolution::Replace, false)]);
         let out = run(std::slice::from_ref(&src), &dest, TransferKind::Move, &mut host).unwrap();
         assert_eq!(out.replaced, 1);
+        // One file gave way inside, and nothing can put it back: no Undo for this job.
+        assert_eq!((out.gave_way, out.undoable, out.kept.is_some()), (1, false, false));
+        assert_eq!(ours(&dest), Vec::<String>::new());
         assert!(!src.exists());
         assert_eq!(fs::read_to_string(dest.join("d/same")).unwrap(), "new");
         assert_eq!(fs::read_to_string(dest.join("d/only-src")).unwrap(), "new");
@@ -1533,5 +1608,583 @@ mod tests {
         let out = run(std::slice::from_ref(&f), &dest, TransferKind::Link, &mut host).unwrap();
         assert_eq!(fs::read_link(dest.join("a")).unwrap(), f);
         assert_eq!(out.created, vec![dest.join("a")]);
+    }
+
+    // ── nothing has its name before it is complete ──
+
+    #[test]
+    fn names_of_ours() {
+        for name in [".ashd-fm.k3x9a2b7.big.bin.part", ".ashd-fm.k3x9a2b7.replaced", ".ashd-fm.x.part"] {
+            assert!(is_ours(OsStr::new(name)), "{name}");
+        }
+        for name in ["big.bin", ".big.bin.part", "big.bin.part", ".ashd-fm.conf", ".ashd-fm", ".ashd-fm.replaced.txt", "x.ashd-fm.y.part"] {
+            assert!(!is_ours(OsStr::new(name)), "{name}");
+        }
+        let (a, b) = (our_name("big.bin", PART), our_name("big.bin", PART));
+        assert!(is_ours(OsStr::new(&a)) && a.ends_with(".big.bin.part") && a != b, "{a} {b}");
+        assert!(is_ours(OsStr::new(&our_name("", KEPT))));
+        // A name as long as a name may be still gives one that the file system takes.
+        let long = our_name(&"ж".repeat(127), PART);
+        assert!(long.len() <= NAME_MAX && is_ours(OsStr::new(&long)), "{}", long.len());
+    }
+
+    #[test]
+    fn a_file_stopped_halfway_leaves_nothing() {
+        let s = Scratch::new("midfile");
+        let src = s.big("in/big.bin");
+        let dest = s.dir("out");
+        let ctl = Rc::new(Control::default());
+        let seen = Rc::new(RefCell::new(None));
+        let mut host = TestHost::new(vec![]).under_way({
+            let (ctl, dest, seen) = (ctl.clone(), dest.clone(), seen.clone());
+            move || {
+                *seen.borrow_mut() = Some((shown(&dest), ours(&dest)));
+                ctl.cancel.store(true, Ordering::Relaxed);
+            }
+        });
+        let stopped = run_transfer(std::slice::from_ref(&src), &dest, TransferKind::Copy, &ctl, &mut host).unwrap_err();
+        assert_eq!(stopped, Stop::Cancelled);
+        // While it was written nobody could take it for big.bin…
+        let (shown_then, ours_then) = seen.borrow_mut().take().unwrap();
+        assert_eq!(shown_then, Vec::<String>::new());
+        assert!(matches!(ours_then.as_slice(), [one] if one.ends_with(".big.bin.part")), "{ours_then:?}");
+        // …and nothing of it stays.
+        assert_eq!(names(&dest), Vec::<String>::new());
+        assert_eq!(fs::read(&src).unwrap(), big_bytes());
+    }
+
+    #[test]
+    fn pause_keeps_the_name_back_and_resume_finishes() {
+        let s = Scratch::new("pause");
+        let src = s.big("in/big.bin");
+        let dest = s.dir("out");
+        let ctl = Arc::new(Control::default());
+        let looked = Arc::new(Mutex::new(None));
+        let mut host = TestHost::new(vec![]).under_way({
+            let (ctl, dest, looked) = (ctl.clone(), dest.clone(), looked.clone());
+            move || {
+                ctl.pause.store(true, Ordering::Relaxed);
+                // Someone else looks at the folder while the job is paused, twice, then resumes it.
+                let look = std::thread::spawn(move || {
+                    let size = |dest: &Path| ours(dest).first().map(|part| fs::metadata(dest.join(part)).unwrap().len());
+                    std::thread::sleep(Duration::from_millis(120));
+                    let first = (shown(&dest), ours(&dest).len(), size(&dest));
+                    std::thread::sleep(Duration::from_millis(120));
+                    let second = (shown(&dest), ours(&dest).len(), size(&dest));
+                    ctl.pause.store(false, Ordering::Relaxed);
+                    (first, second)
+                });
+                *looked.lock().unwrap() = Some(look);
+            }
+        });
+        let out = run_transfer(std::slice::from_ref(&src), &dest, TransferKind::Copy, &ctl, &mut host).unwrap();
+        let (first, second) = looked.lock().unwrap().take().unwrap().join().unwrap();
+        // Paused: no big.bin, one part, and it does not grow.
+        assert_eq!(first, second);
+        assert_eq!((first.0.len(), first.1), (0, 1));
+        assert!(first.2.is_some_and(|size| size > 0 && size < big_bytes().len() as u64), "{first:?}");
+        // Resumed: complete, and the part is gone.
+        assert_eq!(names(&dest), ["big.bin"]);
+        assert_eq!(fs::read(dest.join("big.bin")).unwrap(), big_bytes());
+        assert_eq!((out.files, host.last), (1, host.totals));
+    }
+
+    #[test]
+    fn a_folder_is_there_whole_or_not_at_all() {
+        let s = Scratch::new("whole");
+        let src = s.dir("in/tree");
+        s.file("in/tree/a.txt", "alpha");
+        s.big("in/tree/sub/big.bin");
+        let dest = s.dir("out");
+        let seen = Rc::new(RefCell::new(None));
+        let mut host = TestHost::new(vec![]).under_way({
+            let (dest, seen) = (dest.clone(), seen.clone());
+            move || *seen.borrow_mut() = Some((shown(&dest), ours(&dest).len()))
+        });
+        let out = run(std::slice::from_ref(&src), &dest, TransferKind::Copy, &mut host).unwrap();
+        assert_eq!(seen.borrow_mut().take(), Some((vec![], 1)));
+        assert_eq!(names(&dest), ["tree"]);
+        assert_eq!(fs::read(dest.join("tree/sub/big.bin")).unwrap(), big_bytes());
+        assert_eq!(fs::read_to_string(dest.join("tree/a.txt")).unwrap(), "alpha");
+        assert_eq!((out.files, out.created, host.last), (2, vec![dest.join("tree")], host.totals));
+
+        // Stopped halfway, also when a folder in it is closed to writing: nothing stays.
+        fs::set_permissions(src.join("sub"), fs::Permissions::from_mode(0o555)).unwrap();
+        let far = s.dir("far");
+        let ctl = Rc::new(Control::default());
+        let mut host = TestHost::new(vec![]);
+        host.watch = Some(Box::new({
+            let (ctl, total) = (ctl.clone(), big_bytes().len() as u64 + 5);
+            // After everything is written, before the folder gets its name.
+            move |bytes, files| ctl.cancel.store(bytes == total && files == 2, Ordering::Relaxed)
+        }));
+        assert_eq!(run_transfer(std::slice::from_ref(&src), &far, TransferKind::Copy, &ctl, &mut host).unwrap_err(), Stop::Cancelled);
+        fs::set_permissions(src.join("sub"), fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(names(&far), Vec::<String>::new());
+    }
+
+    #[test]
+    fn merging_shows_each_new_thing_when_it_is_complete() {
+        let s = Scratch::new("mergeparts");
+        let src = s.dir("in/d");
+        s.file("in/d/same.txt", "new");
+        s.big("in/d/sub/big.bin");
+        let dest = s.dir("out");
+        s.file("out/d/same.txt", "old");
+        s.file("out/d/mine.txt", "mine");
+        let seen = Rc::new(RefCell::new(None));
+        let mut host = TestHost::new(vec![reply(Resolution::Replace, false)]).under_way({
+            let (dir, seen) = (dest.join("d"), seen.clone());
+            move || *seen.borrow_mut() = Some(shown(&dir))
+        });
+        let out = run(std::slice::from_ref(&src), &dest, TransferKind::Copy, &mut host).unwrap();
+        // `sub` (with the big file) was on its way then; whether same.txt was done depends on
+        // the order the folder is read in.
+        let then = seen.borrow_mut().take().unwrap();
+        assert!(then.contains(&"mine.txt".to_string()) && !then.contains(&"sub".to_string()), "{then:?}");
+        assert_eq!(names(&dest.join("d")), ["mine.txt", "same.txt", "sub"]);
+        assert_eq!(fs::read_to_string(dest.join("d/same.txt")).unwrap(), "new");
+        assert_eq!(fs::read(dest.join("d/sub/big.bin")).unwrap(), big_bytes());
+        assert_eq!((out.gave_way, out.undoable, host.last), (1, false, host.totals));
+    }
+
+    // ── failure ──
+
+    #[test]
+    fn a_closed_folder_takes_nothing() {
+        if is_root() {
+            return; // root may write anywhere
+        }
+        let s = Scratch::new("closed");
+        let f = s.file("in/a.txt", "alpha");
+        let d = s.dir("in/tree");
+        s.file("in/tree/b.txt", "beta");
+        let dest = s.dir("out");
+        fs::set_permissions(&dest, fs::Permissions::from_mode(0o555)).unwrap();
+        for kind in [TransferKind::Copy, TransferKind::Move, TransferKind::Link] {
+            for src in [&f, &d] {
+                let err = run(std::slice::from_ref(src), &dest, kind, &mut TestHost::new(vec![])).unwrap_err();
+                assert_eq!(err, Stop::Failed("No access to out".into()), "{kind:?} {src:?}");
+            }
+        }
+        fs::set_permissions(&dest, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(names(&dest), Vec::<String>::new());
+        assert_eq!(fs::read_to_string(&f).unwrap(), "alpha");
+        assert_eq!(fs::read_to_string(d.join("b.txt")).unwrap(), "beta");
+    }
+
+    #[test]
+    fn a_full_disk_leaves_no_half_file() {
+        let s = Scratch::new("full");
+        let small = s.file("in/a.txt", "alpha");
+        let big = s.big("in/big.bin");
+        let tree = s.dir("in/tree");
+        s.file("in/tree/b.txt", "beta");
+        s.big("in/tree/big.bin");
+        let dest = s.dir("out");
+        for (kind, sources) in [
+            (TransferKind::Copy, vec![small.clone(), big.clone()]),
+            (TransferKind::Copy, vec![small.clone(), tree.clone()]),
+            (TransferKind::Move, vec![small.clone(), tree.clone()]),
+        ] {
+            // Another file system for the move, or it would be a rename that writes nothing.
+            OTHER_DISK.set(Some(dest.clone()));
+            ROOM.set(Some(CHUNK as u64 * 2 + 100));
+            let err = run(&sources, &dest, kind, &mut TestHost::new(vec![])).unwrap_err();
+            ROOM.set(None);
+            OTHER_DISK.set(None);
+            assert_eq!(err, Stop::Failed("The disk is full".into()));
+            // What was complete before stays, and is whole; of the rest there is nothing.
+            assert_eq!(names(&dest), ["a.txt"], "{kind:?}");
+            assert_eq!(fs::read_to_string(dest.join("a.txt")).unwrap(), "alpha");
+            // Nothing that was not copied in full has left its place.
+            assert_eq!(fs::read(&big).unwrap(), big_bytes());
+            assert_eq!(names(&tree), ["b.txt", "big.bin"]);
+            fs::remove_file(dest.join("a.txt")).unwrap();
+            if !small.exists() {
+                s.file("in/a.txt", "alpha");
+            }
+        }
+    }
+
+    // ── replace and undo ──
+
+    #[test]
+    fn what_is_replaced_stays_whole_until_the_new_one_is() {
+        let s = Scratch::new("replacemid");
+        let src = s.big("in/a.bin");
+        let dest = s.dir("out");
+        s.file("out/a.bin", "old");
+        let ctl = Rc::new(Control::default());
+        let mut host = TestHost::new(vec![reply(Resolution::Replace, false)]).under_way({
+            let ctl = ctl.clone();
+            move || ctl.cancel.store(true, Ordering::Relaxed)
+        });
+        assert_eq!(run_transfer(&[src], &dest, TransferKind::Copy, &ctl, &mut host).unwrap_err(), Stop::Cancelled);
+        assert_eq!(names(&dest), ["a.bin"]);
+        assert_eq!(fs::read_to_string(dest.join("a.bin")).unwrap(), "old");
+    }
+
+    #[test]
+    fn a_replaced_file_is_kept_and_comes_back() {
+        let s = Scratch::new("undo");
+        let sources = [s.file("in/a.txt", "new a"), s.file("in/b.txt", "new b"), s.file("in/c.txt", "new c")];
+        let dest = s.dir("out");
+        s.file("out/a.txt", "old a");
+        symlink("a.txt", dest.join("b.txt")).unwrap();
+        let mut host = TestHost::new(vec![reply(Resolution::Replace, true)]);
+        let mut out = run(&sources, &dest, TransferKind::Copy, &mut host).unwrap();
+        assert_eq!((out.replaced, out.gave_way, out.undoable), (2, 2, true));
+        assert_eq!(out.over, vec![(sources[0].clone(), dest.join("a.txt")), (sources[1].clone(), dest.join("b.txt"))]);
+        assert_eq!(out.created, vec![dest.join("c.txt")]);
+        assert_eq!(shown(&dest), ["a.txt", "b.txt", "c.txt"]);
+        assert_eq!(fs::read_to_string(dest.join("a.txt")).unwrap(), "new a");
+        assert!(!fs::symlink_metadata(dest.join("b.txt")).unwrap().is_symlink());
+
+        // Undo: both are back as they were. The copies that took their place are gone with
+        // what was kept; c.txt is for the trash (see ops::undo_transfer).
+        let mut kept = out.kept.take().unwrap();
+        assert_eq!(kept.places().collect::<Vec<_>>(), [dest.join("a.txt"), dest.join("b.txt")]);
+        assert_eq!(kept.put_back(true), Ok(2));
+        drop(kept);
+        assert_eq!(names(&dest), ["a.txt", "b.txt", "c.txt"]);
+        assert_eq!(fs::read_to_string(dest.join("a.txt")).unwrap(), "old a");
+        assert_eq!(fs::read_link(dest.join("b.txt")).unwrap(), PathBuf::from("a.txt"));
+    }
+
+    #[test]
+    fn a_folder_over_a_file_can_be_undone_too() {
+        let s = Scratch::new("undodir");
+        let src = s.dir("in/x");
+        s.file("in/x/inner.txt", "new");
+        let dest = s.dir("out");
+        s.file("out/x", "old file");
+        let mut host = TestHost::new(vec![reply(Resolution::Replace, false)]);
+        let mut out = run(std::slice::from_ref(&src), &dest, TransferKind::Copy, &mut host).unwrap();
+        assert!(out.undoable && dest.join("x/inner.txt").is_file());
+        let mut kept = out.kept.take().unwrap();
+        assert_eq!(kept.put_back(true), Ok(1));
+        drop(kept);
+        assert_eq!(names(&dest), ["x"]);
+        assert_eq!(fs::read_to_string(dest.join("x")).unwrap(), "old file");
+    }
+
+    #[test]
+    fn a_replacing_move_goes_back_and_the_old_file_returns() {
+        let s = Scratch::new("undomove");
+        let src = s.file("in/a.txt", "new");
+        let dest = s.dir("out");
+        s.file("out/a.txt", "old");
+        for other_disk in [false, true] {
+            OTHER_DISK.set(other_disk.then(|| dest.clone()));
+            let mut host = TestHost::new(vec![reply(Resolution::Replace, false)]);
+            let mut out = run(std::slice::from_ref(&src), &dest, TransferKind::Move, &mut host).unwrap();
+            assert!(out.undoable && !src.exists() && out.moved.is_empty());
+            assert_eq!(fs::read_to_string(dest.join("a.txt")).unwrap(), "new");
+            // Undo, as ops::undo_transfer does it.
+            assert_eq!(move_back(&out.over), Ok(1));
+            assert_eq!(out.kept.take().unwrap().put_back(false), Ok(1));
+            OTHER_DISK.set(None);
+            assert_eq!(fs::read_to_string(&src).unwrap(), "new");
+            assert_eq!(names(&dest), ["a.txt"]);
+            assert_eq!(fs::read_to_string(dest.join("a.txt")).unwrap(), "old");
+        }
+
+        // The place it came from got taken meanwhile: the move stays, and the old file comes
+        // back beside it rather than not at all.
+        let mut host = TestHost::new(vec![reply(Resolution::Replace, false)]);
+        let mut out = run(std::slice::from_ref(&src), &dest, TransferKind::Move, &mut host).unwrap();
+        s.file("in/a.txt", "someone else's");
+        assert_eq!(move_back(&out.over), Ok(0));
+        assert_eq!(out.kept.take().unwrap().put_back(false), Ok(1));
+        assert_eq!(names(&dest), ["a (1).txt", "a.txt"]);
+        assert_eq!(fs::read_to_string(dest.join("a.txt")).unwrap(), "new");
+        assert_eq!(fs::read_to_string(dest.join("a (1).txt")).unwrap(), "old");
+    }
+
+    #[test]
+    fn no_undo_where_nothing_can_be_kept() {
+        let s = Scratch::new("nokeep");
+        let sources = [s.file("in/a.txt", "new"), s.big("in/big.bin")];
+        let dest = s.dir("out");
+
+        // A file system without hard links.
+        s.file("out/a.txt", "old");
+        NO_LINKS.set(true);
+        let out = run(&sources[..1], &dest, TransferKind::Copy, &mut TestHost::new(vec![reply(Resolution::Replace, false)])).unwrap();
+        NO_LINKS.set(false);
+        assert_eq!((out.gave_way, out.undoable, out.kept.is_some()), (1, false, false));
+        assert_eq!(names(&dest), ["a.txt"]);
+        assert_eq!(fs::read_to_string(dest.join("a.txt")).unwrap(), "new");
+
+        // The disk runs full while something is kept: what the user asked for comes first.
+        fs::write(dest.join("a.txt"), "old").unwrap();
+        ROOM.set(Some(CHUNK as u64 + 10));
+        ROOM_FREED.set(Some(u64::MAX / 2));
+        let out = run(&sources, &dest, TransferKind::Copy, &mut TestHost::new(vec![reply(Resolution::Replace, false)])).unwrap();
+        ROOM.set(None);
+        assert_eq!((out.gave_way, out.undoable, out.kept.is_some()), (1, false, false));
+        assert_eq!(names(&dest), ["a.txt", "big.bin"]);
+        assert_eq!(fs::read(dest.join("big.bin")).unwrap(), big_bytes());
+
+        // The same name replaced twice in one job.
+        let twice = [s.file("in/a.txt", "one"), s.file("in2/a.txt", "two")];
+        let out = run(&twice, &dest, TransferKind::Copy, &mut TestHost::new(vec![reply(Resolution::Replace, true)])).unwrap();
+        assert_eq!((out.gave_way, out.undoable, out.kept.is_some()), (2, false, false));
+        assert_eq!(fs::read_to_string(dest.join("a.txt")).unwrap(), "two");
+        assert_eq!(ours(&dest), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_link_keeps_what_it_replaces() {
+        let s = Scratch::new("linkover");
+        let f = s.file("in/a", "data");
+        let dest = s.dir("out");
+        s.file("out/a", "old");
+        let mut host = TestHost::new(vec![reply(Resolution::Replace, false)]);
+        let mut out = run(std::slice::from_ref(&f), &dest, TransferKind::Link, &mut host).unwrap();
+        assert_eq!(fs::read_link(dest.join("a")).unwrap(), f);
+        assert!(out.undoable);
+        assert_eq!(out.kept.take().unwrap().put_back(true), Ok(1));
+        assert_eq!(names(&dest), ["a"]);
+        assert_eq!(fs::read_to_string(dest.join("a")).unwrap(), "old");
+    }
+
+    // ── a name that gets taken while the copy is made ──
+
+    #[test]
+    fn a_name_taken_meanwhile_is_asked_about() {
+        let s = Scratch::new("late");
+        let src = s.big("in/big.bin");
+        let dest = s.dir("out");
+        let another = |dest: &Path| {
+            let at = dest.join("big.bin");
+            move || fs::write(&at, "another program's").unwrap()
+        };
+
+        // Keep both: the finished copy takes the next name. It is not made a second time.
+        let mut host = TestHost::new(vec![reply(Resolution::KeepBoth, false)]).under_way(another(&dest));
+        let out = run(std::slice::from_ref(&src), &dest, TransferKind::Copy, &mut host).unwrap();
+        assert_eq!((host.conflicts.len(), host.conflicts[0].dst.size), (1, 17));
+        assert_eq!(names(&dest), ["big (1).bin", "big.bin"]);
+        assert_eq!(fs::read_to_string(dest.join("big.bin")).unwrap(), "another program's");
+        assert_eq!(fs::read(dest.join("big (1).bin")).unwrap(), big_bytes());
+        assert_eq!((out.created, out.files, host.last), (vec![dest.join("big (1).bin")], 1, host.totals));
+
+        // Skip, and no answer at all: the copy is dropped, the other file is not touched.
+        for answer in [vec![reply(Resolution::Skip, false)], vec![]] {
+            fs::remove_file(dest.join("big (1).bin")).ok();
+            fs::remove_file(dest.join("big.bin")).unwrap();
+            let asked = !answer.is_empty();
+            let mut host = TestHost::new(answer).under_way(another(&dest));
+            match run(std::slice::from_ref(&src), &dest, TransferKind::Copy, &mut host) {
+                Ok(out) => assert_eq!((asked, out.skipped, out.items, out.files, host.last), (true, 1, 0, 0, host.totals)),
+                Err(stop) => assert_eq!((asked, stop), (false, Stop::Cancelled)),
+            }
+            assert_eq!(names(&dest), ["big.bin"]);
+            assert_eq!(fs::read_to_string(dest.join("big.bin")).unwrap(), "another program's");
+        }
+
+        // Replace: only now, and what gives way is kept like any other.
+        fs::remove_file(dest.join("big.bin")).unwrap();
+        let mut host = TestHost::new(vec![reply(Resolution::Replace, false)]).under_way(another(&dest));
+        let mut out = run(std::slice::from_ref(&src), &dest, TransferKind::Copy, &mut host).unwrap();
+        assert_eq!((out.replaced, out.undoable), (1, true));
+        assert_eq!(fs::read(dest.join("big.bin")).unwrap(), big_bytes());
+        assert_eq!(out.kept.take().unwrap().put_back(true), Ok(1));
+        assert_eq!(names(&dest), ["big.bin"]);
+        assert_eq!(fs::read_to_string(dest.join("big.bin")).unwrap(), "another program's");
+    }
+
+    #[test]
+    fn a_name_we_picked_is_picked_again_when_it_is_taken() {
+        let s = Scratch::new("latepick");
+        let src = s.big("big.bin");
+        // Two pastes in place at once: both are after `big copy.bin`.
+        let mut host = TestHost::new(vec![]).under_way({
+            let at = s.path("big copy.bin");
+            move || fs::write(&at, "the other paste").unwrap()
+        });
+        let out = run(std::slice::from_ref(&src), &s.0, TransferKind::Copy, &mut host).unwrap();
+        assert!(host.conflicts.is_empty());
+        assert_eq!(out.created, vec![s.path("big copy 2.bin")]);
+        assert_eq!(names(&s.0), ["big copy 2.bin", "big copy.bin", "big.bin"]);
+        assert_eq!(fs::read_to_string(s.path("big copy.bin")).unwrap(), "the other paste");
+        assert_eq!(fs::read(s.path("big copy 2.bin")).unwrap(), big_bytes());
+    }
+
+    // ── another file system ──
+
+    #[test]
+    fn a_move_to_another_disk_copies_first_and_deletes_last() {
+        let s = Scratch::new("otherdisk");
+        let f = s.big("in/big.bin");
+        let d = s.dir("in/tree");
+        s.file("in/tree/a.txt", "alpha");
+        s.file("in/tree/sub/b.txt", "beta");
+        symlink("a.txt", d.join("link")).unwrap();
+        let dest = s.dir("out");
+        OTHER_DISK.set(Some(dest.clone()));
+
+        let seen = Rc::new(RefCell::new(None));
+        let mut host = TestHost::new(vec![]).under_way({
+            let (f, dest, seen) = (f.clone(), dest.clone(), seen.clone());
+            move || *seen.borrow_mut() = Some((f.exists(), shown(&dest), ours(&dest).len()))
+        });
+        let out = run(&[f.clone(), d.clone()], &dest, TransferKind::Move, &mut host).unwrap();
+        // While the copy was made the original was there, and the copy had no name yet.
+        assert_eq!(seen.borrow_mut().take(), Some((true, vec![], 1)));
+        assert!(!f.exists() && !d.exists());
+        assert_eq!(names(&dest), ["big.bin", "tree"]);
+        assert_eq!(fs::read(dest.join("big.bin")).unwrap(), big_bytes());
+        assert_eq!(fs::read_to_string(dest.join("tree/sub/b.txt")).unwrap(), "beta");
+        assert_eq!(fs::read_link(dest.join("tree/link")).unwrap(), PathBuf::from("a.txt"));
+        assert_eq!(out.moved, vec![(f.clone(), dest.join("big.bin")), (d.clone(), dest.join("tree"))]);
+        assert_eq!((out.files, host.last), (4, host.totals));
+
+        // Undo crosses the border the other way.
+        assert_eq!(move_back(&out.moved), Ok(2));
+        assert_eq!(names(&dest), Vec::<String>::new());
+        assert_eq!(fs::read(&f).unwrap(), big_bytes());
+        assert_eq!(names(&d), ["a.txt", "link", "sub"]);
+
+        // Stopped in the middle of the copy: the original has not moved, the copy is gone.
+        let ctl = Rc::new(Control::default());
+        let mut host = TestHost::new(vec![]).under_way({
+            let ctl = ctl.clone();
+            move || ctl.cancel.store(true, Ordering::Relaxed)
+        });
+        let stopped = run_transfer(std::slice::from_ref(&f), &dest, TransferKind::Move, &ctl, &mut host).unwrap_err();
+        assert_eq!(stopped, Stop::Cancelled);
+        OTHER_DISK.set(None);
+        assert_eq!(names(&dest), Vec::<String>::new());
+        assert_eq!(fs::read(&f).unwrap(), big_bytes());
+    }
+
+    #[test]
+    fn a_move_between_two_real_file_systems() {
+        let s = Scratch::new("realdisks");
+        let shm = Path::new("/dev/shm");
+        let far = shm.join(format!("fm-test-{}-realdisks", std::process::id()));
+        let two = fs::metadata(shm).is_ok_and(|m| m.is_dir() && m.dev() != fs::metadata(&s.0).unwrap().dev());
+        if !two || fs::create_dir_all(&far).is_err() {
+            eprintln!("a_move_between_two_real_file_systems: NOT RUN, {} and /dev/shm are one file system", s.0.display());
+            return;
+        }
+        let far = Scratch(far);
+        let f = s.big("in/big.bin");
+        let d = s.dir("in/tree");
+        s.file("in/tree/a.txt", "alpha");
+        s.file("in/tree/sub/b.txt", "beta");
+        far.file("a.txt", "old");
+        let over = s.file("in/a.txt", "new");
+
+        let mut host = TestHost::new(vec![reply(Resolution::Replace, false)]);
+        let mut out = run(&[f.clone(), d.clone(), over.clone()], &far.0, TransferKind::Move, &mut host).unwrap();
+        assert!(!f.exists() && !d.exists() && !over.exists());
+        assert_eq!(shown(&far.0), ["a.txt", "big.bin", "tree"]);
+        assert_eq!(fs::read(far.path("big.bin")).unwrap(), big_bytes());
+        assert_eq!(fs::read_to_string(far.path("tree/sub/b.txt")).unwrap(), "beta");
+        assert_eq!(fs::read_to_string(far.path("a.txt")).unwrap(), "new");
+        assert_eq!((out.files, out.undoable, host.last), (4, true, host.totals));
+
+        // And all of it back: the moves, then the file that gave way.
+        let mut pairs = out.moved.clone();
+        pairs.extend(out.over.iter().cloned());
+        assert_eq!(move_back(&pairs), Ok(3));
+        assert_eq!(out.kept.take().unwrap().put_back(false), Ok(1));
+        assert_eq!(names(&far.0), ["a.txt"]);
+        assert_eq!(fs::read_to_string(far.path("a.txt")).unwrap(), "old");
+        assert_eq!(fs::read(&f).unwrap(), big_bytes());
+        assert_eq!(fs::read_to_string(d.join("sub/b.txt")).unwrap(), "beta");
+        assert_eq!(fs::read_to_string(&over).unwrap(), "new");
+    }
+
+    // ── what a crash leaves ──
+
+    /// Things as a job that was killed leaves them, and one as a job that is alive holds it.
+    fn leftovers(s: &Scratch, dir: &str) -> (Vec<PathBuf>, File) {
+        let stale = [".ashd-fm.aaaaaaaa.x.bin.part", ".ashd-fm.bbbbbbbb.tree.part", ".ashd-fm.cccccccc.replaced"];
+        s.file(&format!("{dir}/{}", stale[0]), "half a file");
+        let inner = s.file(&format!("{dir}/{}/sub/inner.txt", stale[1]), "half a tree");
+        s.file(&format!("{dir}/{}/1.old.txt", stale[2]), "kept for an Undo nobody can ask for");
+        // A folder in the half tree that is closed to writing, as a copied one may be.
+        fs::set_permissions(inner.parent().unwrap(), fs::Permissions::from_mode(0o555)).unwrap();
+        let live = s.file(&format!("{dir}/.ashd-fm.dddddddd.y.bin.part"), "being written");
+        let held = File::open(live).unwrap();
+        assert_eq!(try_lock(&held).ok(), Some(true));
+        // Not ours, whatever they look like.
+        s.file(&format!("{dir}/.y.bin.part"), "the user's");
+        s.file(&format!("{dir}/.ashd-fm.conf"), "the user's");
+        (stale.iter().map(|name| s.path(dir).join(name)).collect(), held)
+    }
+
+    #[test]
+    fn a_job_first_removes_what_a_crash_left() {
+        let s = Scratch::new("stale");
+        let (stale, held) = leftovers(&s, "out");
+        let src = s.file("in/a.txt", "alpha");
+        run(&[src], &s.path("out"), TransferKind::Copy, &mut TestHost::new(vec![])).unwrap();
+        assert!(stale.iter().all(|path| !exists(path)), "{:?}", names(&s.path("out")));
+        assert_eq!(names(&s.path("out")), [".ashd-fm.conf", ".ashd-fm.dddddddd.y.bin.part", ".y.bin.part", "a.txt"]);
+        // Once its job is gone, that one is left over as well.
+        drop(held);
+        sweep(&s.path("out"));
+        assert_eq!(names(&s.path("out")), [".ashd-fm.conf", ".y.bin.part", "a.txt"]);
+    }
+
+    #[test]
+    fn a_listing_shows_none_of_ours_and_removes_the_stale() {
+        let s = Scratch::new("listing");
+        let (stale, held) = leftovers(&s, "dir");
+        let dir = s.path("dir");
+        s.file("dir/a.txt", "alpha");
+        let inner = s.dir("dir/folder");
+        s.file("dir/folder/b.txt", "beta");
+        s.file("dir/folder/.ashd-fm.eeeeeeee.c.txt.part", "half");
+
+        let listed = crate::fs_model::read_dir(&dir, &Default::default()).unwrap();
+        let mut listed: Vec<String> = listed.iter().map(|e| e.name.to_string()).collect();
+        listed.sort();
+        assert_eq!(listed, [".ashd-fm.conf", ".y.bin.part", "a.txt", "folder"]);
+        // …and a folder does not count what it does not show.
+        assert_eq!(crate::fs_model::Entry::from_path(&inner).unwrap().child_count, Some(1));
+        assert_eq!(tree_size(&inner, None), (4, 1));
+
+        until("the stale ones are removed", || stale.iter().all(|path| !exists(path)));
+        assert_eq!(ours(&dir), [".ashd-fm.dddddddd.y.bin.part"]);
+        drop(held);
+    }
+
+    #[test]
+    fn a_symlink_of_ours_is_left_over_after_a_day() {
+        let s = Scratch::new("stalelink");
+        let dir = s.dir("dir");
+        let (fresh, old) = (dir.join(".ashd-fm.aaaaaaaa.a.part"), dir.join(".ashd-fm.bbbbbbbb.b.part"));
+        symlink("nowhere", &fresh).unwrap();
+        symlink("nowhere", &old).unwrap();
+        let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_secs() as libc::time_t;
+        let two_days_ago = libc::timespec { tv_sec: now - 2 * 24 * 3600, tv_nsec: 0 };
+        let path = CString::new(old.as_os_str().as_bytes()).unwrap();
+        // SAFETY: a NUL-terminated path and two timespecs that live through the call.
+        let set = unsafe { libc::utimensat(libc::AT_FDCWD, path.as_ptr(), [two_days_ago; 2].as_ptr(), libc::AT_SYMLINK_NOFOLLOW) };
+        assert_eq!(set, 0);
+        sweep(&dir);
+        assert_eq!(names(&dir), [".ashd-fm.aaaaaaaa.a.part"]);
+    }
+
+    #[test]
+    fn a_copied_folder_leaves_out_what_another_job_has_not_finished() {
+        let s = Scratch::new("skipours");
+        let src = s.dir("in/tree");
+        s.file("in/tree/a.txt", "alpha");
+        s.file("in/tree/.ashd-fm.aaaaaaaa.b.txt.part", "half of b");
+        s.file("in/tree/sub/.ashd-fm.bbbbbbbb.c.part/d.txt", "half of c");
+        let dest = s.dir("out");
+        let mut host = TestHost::new(vec![]);
+        let out = run(std::slice::from_ref(&src), &dest, TransferKind::Copy, &mut host).unwrap();
+        assert_eq!((host.totals, host.last, out.files), ((5, 1), (5, 1), 1));
+        assert_eq!(names(&dest.join("tree")), ["a.txt", "sub"]);
+        assert_eq!(names(&dest.join("tree/sub")), Vec::<String>::new());
     }
 }
