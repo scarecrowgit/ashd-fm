@@ -122,7 +122,12 @@ impl Entry {
             is_symlink,
             symlink_target: if is_symlink { fs::read_link(path).ok() } else { None },
             size: if is_dir { 0 } else { meta.size() },
-            child_count: if is_dir { fs::read_dir(path).ok().map(|d| d.count()) } else { None },
+            child_count: if is_dir {
+                // Without what a copy has not finished there (ops): a listing never shows it.
+                fs::read_dir(path).ok().map(|d| d.flatten().filter(|e| !crate::ops::is_ours(&e.file_name())).count())
+            } else {
+                None
+            },
             modified: meta.modified().ok(),
             mode: meta.permissions().mode(),
         })
@@ -229,6 +234,8 @@ pub fn read_dir(path: &Path, found: &AtomicUsize) -> Result<Vec<Entry>, DirError
         _ => DirError::Other(format!("{}.", error_words(&e, path))),
     })?;
     let paths: Vec<PathBuf> = rd.filter_map(|e| e.ok()).map(|e| e.path()).collect();
+    // What a copy has not finished here is not listed, and what a crash left of it is removed.
+    let paths = crate::ops::without_ours(paths);
     found.store(paths.len(), AtomicOrdering::Relaxed);
     Ok(paths.iter().filter_map(|path| Entry::from_path(path)).collect())
 }
