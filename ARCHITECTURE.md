@@ -109,6 +109,32 @@ window. Each region is a module exposing:
   `app.lists_many_folders()` (a search or a tag view) before assuming otherwise.
   `app.shown_view()` is the view on screen: always the list while filtering or searching.
 
+## Copy and move
+
+`ops/transfer.rs` is the engine (no GPUI, unit-tested); `ops.rs` runs it on a thread and shows
+what it did. Its rules, which a change must keep:
+
+- **Nothing has its final name before it is complete.** A file is written as
+  `.ashd-fm.<id>.<name>.part` in the folder it goes to, synced (`fsync`) and renamed. A new
+  folder is built as a whole under such a name, synced once (`syncfs`) and renamed: a tree is
+  there complete or not at all. Merging into a folder that exists ("Merge" in the conflict
+  dialog) cannot be all or nothing: there the rule holds for each file and each new folder
+  that goes in. Stop and failure remove the `.part`; what got its name before that stays.
+- A job holds a lock (`flock`) on its `.part`. One that nobody holds is left over from a crash.
+  Names of ours (`ops::is_ours`) are never rows (`fs_model::read_dir`, a folder's item count,
+  search results) and are not copied with a folder; the stale ones are removed when their
+  folder is listed and when a job starts to fill it. The space view counts them: they take room.
+- Nothing is overwritten without "Replace". Renames do not replace (`RENAME_NOREPLACE`), and a
+  name that gets taken while the copy is made is asked about then, the finished copy waiting.
+- A move to another file system is a copy; the original is deleted once the copy has its name
+  and that name is on the disk.
+- "Replace" keeps the old file (a hard link in `.ashd-fm.<id>.replaced/` in the same folder,
+  so it takes no room of its own) for as long as the toast offers Undo (`ops::Replaced`), then
+  deletes it. Undo is offered only when it reverses the whole job (`Outcome::undoable`): not
+  after a merge, a folder that went to the trash, on a file system without hard links, or
+  when the disk ran full and the kept files had to go. The toast says `, N replaced` either way.
+- The price: one `fsync` for each file that is copied by itself or into a folder that exists.
+
 ## Keyboard
 
 All bindings are in `actions.rs`. Letter keys are bound in the context `Fm && !TextInput`, so
