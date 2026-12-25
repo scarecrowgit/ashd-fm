@@ -28,7 +28,7 @@ use crate::{
 };
 
 pub use transfer::{ConflictInfo, FileInfo, Resolution};
-pub(crate) use transfer::{exists, numbered_name, split_ext, tree_size};
+pub(crate) use transfer::{exists, is_ours, numbered_name, split_ext, tree_size, without_ours};
 use transfer::{Control, Host, Outcome, Reply, Stop};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -157,15 +157,45 @@ impl Job {
     }
 }
 
-/// What the toast's **Undo** reverses.
-#[derive(Clone, Debug)]
+/// What the toast's **Undo** reverses. It is offered only when it can reverse all of it.
+#[derive(Debug)]
 pub enum UndoOp {
-    /// Copies / links that were created: move them to the trash.
-    Created(Vec<PathBuf>),
-    /// Moves: `(original, new)` — move back.
-    Moved(Vec<(PathBuf, PathBuf)>),
+    /// Copies / links that were created: move them to the trash, and put back what gave way.
+    Created(Vec<PathBuf>, Replaced),
+    /// Moves: `(original, new)` — move back, and put back what gave way.
+    Moved(Vec<(PathBuf, PathBuf)>, Replaced),
     /// Trashed items: restore.
     Trashed(Vec<trash::TrashItem>),
+}
+
+/// What a job replaced, and what Undo needs to put it back. The files that gave way are kept
+/// for as long as this lives, which is as long as the toast offers Undo; then they are deleted.
+#[derive(Debug, Default)]
+pub struct Replaced {
+    /// `(source, destination)` of each item that took the place of another.
+    by: Vec<(PathBuf, PathBuf)>,
+    kept: Option<transfer::Stash>,
+}
+
+impl Replaced {
+    /// Put back what gave way. `swap`: what took its place is a copy, and goes for good.
+    fn put_back(&mut self, swap: bool) -> Result<usize, String> {
+        self.kept.take().map_or(Ok(0), |mut kept| kept.put_back(swap))
+    }
+
+    /// Where something gave way and is kept.
+    fn places(&self) -> impl Iterator<Item = &Path> {
+        self.kept.iter().flat_map(|kept| kept.places())
+    }
+}
+
+impl Drop for Replaced {
+    fn drop(&mut self) {
+        // Deleting what was kept may take a while: not on the thread that draws.
+        if let Some(kept) = self.kept.take() {
+            let _ = std::thread::Builder::new().name("fm-unkeep".into()).spawn(move || drop(kept));
+        }
+    }
 }
 
 pub struct OpsState {
@@ -447,10 +477,44 @@ fn cursor_after(before: Option<&Path>, now: Option<&Path>, created: &[PathBuf], 
     created.iter().find(|path| path.parent() == Some(cwd)).filter(|_| before == now).cloned()
 }
 
+/// What the toast says about a finished job: what was done, and plainly what gave way to it.
+fn done_text(kind: TransferKind, sources: &[PathBuf], outcome: &Outcome, skipped_all: bool) -> String {
+    let mut text = if outcome.items == 0 {
+        format!("Nothing {}", kind.past().to_lowercase())
+    } else if let ([one], 1) = (sources, outcome.items) {
+        format!("{} {}", kind.past(), name_of(one))
+    } else if kind == TransferKind::Link {
+        format!("{} {}", kind.past(), plural(outcome.items as u64, "item"))
+    } else {
+        format!("{} {}", kind.past(), plural(outcome.files, "file"))
+    };
+    if outcome.gave_way > 0 {
+        text += &format!(", {} replaced", outcome.gave_way);
+    }
+    if outcome.skipped > 0 && !skipped_all {
+        text += &format!(", {} skipped", outcome.skipped);
+    }
+    text
+}
+
+/// The Undo of a finished job, if it can reverse all the job did. A job that replaced something
+/// it could not keep, or put things into folders that were there, has none: an Undo that does
+/// less than it says is worse than no Undo.
+fn undo_for(kind: TransferKind, outcome: &mut Outcome) -> Option<UndoOp> {
+    let replaced = Replaced { by: std::mem::take(&mut outcome.over), kept: outcome.kept.take() };
+    if !outcome.undoable || (outcome.created.is_empty() && replaced.by.is_empty()) {
+        return None;
+    }
+    Some(match kind {
+        TransferKind::Move => UndoOp::Moved(outcome.moved.clone(), replaced),
+        _ => UndoOp::Created(outcome.created.clone(), replaced),
+    })
+}
+
 fn finish_job(app: &mut FmApp, job: Job, result: Result<Outcome, Stop>, cx: &mut Context<FmApp>) {
     let kind = job.kind;
     match result {
-        Ok(outcome) => {
+        Ok(mut outcome) => {
             if app.tab().id == job.tab_id && !app.tab().has_results() {
                 let now = app.cursor_entry().map(|e| e.path.as_path());
                 let landed = cursor_after(job.cursor.as_deref(), now, &outcome.created, app.cwd());
@@ -461,28 +525,14 @@ fn finish_job(app: &mut FmApp, job: Job, result: Result<Outcome, Stop>, cx: &mut
             if job.from_cut && app.ops.clipboard.as_ref().is_some_and(|c| c.mode == ClipMode::Cut && c.paths == job.sources) {
                 app.ops.clipboard = None;
             }
-            let mut text = if outcome.items == 0 {
-                format!("Nothing {}", kind.past().to_lowercase())
-            } else if let ([one], 1) = (job.sources.as_slice(), outcome.items) {
-                format!("{} {}", kind.past(), name_of(one))
-            } else if kind == TransferKind::Link {
-                format!("{} {}", kind.past(), plural(outcome.items as u64, "item"))
-            } else {
-                format!("{} {}", kind.past(), plural(outcome.files, "file"))
-            };
-            if outcome.skipped > 0 && !(outcome.items == 0 && kind == TransferKind::Move && outcome.skipped == job.sources.len()) {
-                text += &format!(", {} skipped", outcome.skipped);
-            }
+            let skipped_all = outcome.items == 0 && kind == TransferKind::Move && outcome.skipped == job.sources.len();
+            let text = done_text(kind, &job.sources, &outcome, skipped_all);
             if kind == TransferKind::Move {
                 // Tags follow their files.
                 sidebar::move_tags(app, &outcome.moved, cx);
             }
-            let undo = match kind {
-                _ if outcome.created.is_empty() => None,
-                TransferKind::Move => Some(UndoOp::Moved(outcome.moved.clone())),
-                _ => Some(UndoOp::Created(outcome.created.clone())),
-            };
             let open = (outcome.items > 0).then(|| (job.to.clone(), outcome.created.first().cloned()));
+            let undo = undo_for(kind, &mut outcome);
             overlays::show_toast(app, Toast { text: text.into(), error: false, open, undo }, cx);
         }
         Err(Stop::Cancelled) => overlays::toast(app, format!("Stopped {}", kind.present().to_lowercase()), cx),
@@ -552,9 +602,41 @@ fn first_back(op: &UndoOp, cwd: &Path) -> Option<PathBuf> {
         (parent == cwd || parent == real).then(|| Some(cwd.join(path.file_name()?)))?
     };
     match op {
-        UndoOp::Created(_) => None,
-        UndoOp::Moved(pairs) => pairs.iter().find_map(|(from, _)| here(from.clone())),
+        UndoOp::Created(_, replaced) => replaced.places().find_map(|place| here(place.to_path_buf())),
+        UndoOp::Moved(pairs, replaced) => {
+            pairs.iter().chain(&replaced.by).find_map(|(from, _)| here(from.clone()))
+        }
         UndoOp::Trashed(items) => items.iter().find_map(|item| here(item.original_path())),
+    }
+}
+
+/// Reverse a finished copy, link or move. BLOCKING. The number of items it was undone for.
+fn undo_transfer(op: UndoOp) -> Result<usize, String> {
+    match op {
+        UndoOp::Created(mut paths, mut replaced) => {
+            // What gave way comes back first: that does not depend on the trash. The copy that
+            // took its place goes for good with what was kept.
+            let kept: HashSet<PathBuf> = replaced.places().map(Path::to_path_buf).collect();
+            let back = replaced.put_back(true)?;
+            // What took the place of something that was gone by then is a new copy like the rest.
+            paths.extend(replaced.by.iter().map(|(_, dst)| dst.clone()).filter(|dst| !kept.contains(dst)));
+            let existing: Vec<PathBuf> = paths.into_iter().filter(|p| transfer::exists(p)).collect();
+            if !existing.is_empty() {
+                trash::delete_all(&existing).map_err(|e| trash_words(&e, &existing[0]))?;
+            }
+            Ok(existing.len() + back)
+        }
+        UndoOp::Moved(mut pairs, mut replaced) => {
+            pairs.extend(replaced.by.iter().cloned());
+            let n = transfer::move_back(&pairs)?;
+            replaced.put_back(false)?;
+            Ok(n)
+        }
+        UndoOp::Trashed(items) => {
+            let n = items.len();
+            let first = items.first().map(|item| item.original_path()).unwrap_or_default();
+            trash::os_limited::restore_all(items).map(|_| n).map_err(|e| trash_words(&e, &first))
+        }
     }
 }
 
@@ -562,26 +644,13 @@ fn first_back(op: &UndoOp, cwd: &Path) -> Option<PathBuf> {
 pub fn undo(app: &mut FmApp, op: UndoOp, cx: &mut Context<FmApp>) {
     // Moved items go back where they were, and so do their tags.
     let moved_back: Vec<(PathBuf, PathBuf)> = match &op {
-        UndoOp::Moved(pairs) => pairs.iter().map(|(from, to)| (to.clone(), from.clone())).collect(),
+        UndoOp::Moved(pairs, _) => pairs.iter().map(|(from, to)| (to.clone(), from.clone())).collect(),
         _ => Vec::new(),
     };
     let cwd = app.cwd().to_path_buf();
     let task = cx.background_spawn(async move {
         let back = first_back(&op, &cwd);
-        let result = match op {
-            UndoOp::Created(paths) => {
-                let existing: Vec<PathBuf> = paths.into_iter().filter(|p| transfer::exists(p)).collect();
-                let n = existing.len();
-                trash::delete_all(&existing).map(|_| n).map_err(|e| trash_words(&e, existing.first().unwrap_or(&cwd)))
-            }
-            UndoOp::Moved(pairs) => transfer::move_back(&pairs),
-            UndoOp::Trashed(items) => {
-                let n = items.len();
-                let first = items.first().map(|item| item.original_path()).unwrap_or_default();
-                trash::os_limited::restore_all(items).map(|_| n).map_err(|e| trash_words(&e, &first))
-            }
-        };
-        (result, back)
+        (undo_transfer(op), back)
     });
     cx.spawn(async move |this, cx| {
         let (result, back) = task.await;
@@ -860,8 +929,8 @@ mod tests {
     #[test]
     fn undo_finds_what_comes_back() {
         let dir = std::env::temp_dir();
-        let op = UndoOp::Moved(vec![("/elsewhere/a".into(), "/x/a".into()), (dir.join("b"), "/x/b".into())]);
-        assert_eq!(first_back(&op, &dir), Some(dir.join("b")));
-        assert_eq!(first_back(&UndoOp::Created(vec![dir.join("b")]), &dir), None);
+        let pairs = vec![("/elsewhere/a".into(), "/x/a".into()), (dir.join("b"), "/x/b".into())];
+        assert_eq!(first_back(&UndoOp::Moved(pairs, Replaced::default()), &dir), Some(dir.join("b")));
+        assert_eq!(first_back(&UndoOp::Created(vec![dir.join("b")], Replaced::default()), &dir), None);
     }
 }

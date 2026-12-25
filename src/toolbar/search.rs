@@ -290,7 +290,8 @@ fn walk(root: &Path, needle: &str, show_hidden: bool, max_visited: usize, cancel
                 break 'walk;
             }
             let name = entry.file_name().to_string_lossy().into_owned();
-            if !show_hidden && name.starts_with('.') {
+            // ops: what a copy has not finished is never a result.
+            if (!show_hidden && name.starts_with('.')) || crate::ops::is_ours(&entry.file_name()) {
                 continue;
             }
             if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
