@@ -898,6 +898,7 @@ pub fn act_new_folder(app: &mut FmApp, _: &NewFolder, _window: &mut Window, cx: 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use transfer::ConflictInfo;
 
     #[test]
     fn cursor_lands_on_what_arrived() {
@@ -932,5 +933,142 @@ mod tests {
         let pairs = vec![("/elsewhere/a".into(), "/x/a".into()), (dir.join("b"), "/x/b".into())];
         assert_eq!(first_back(&UndoOp::Moved(pairs, Replaced::default()), &dir), Some(dir.join("b")));
         assert_eq!(first_back(&UndoOp::Created(vec![dir.join("b")], Replaced::default()), &dir), None);
+    }
+
+    /// Answers every conflict with Replace.
+    struct Replacing;
+
+    impl Host for Replacing {
+        fn totals(&mut self, _: u64, _: u64) {}
+        fn progress(&mut self, _: u64, _: u64) {}
+        fn conflict(&mut self, _: ConflictInfo) -> Option<Reply> {
+            Some(Reply { resolution: Resolution::Replace, apply_to_all: true })
+        }
+    }
+
+    /// `in/` and `out/` in a fresh folder; `out/a.txt` is "old", and each of `incoming` is in `in/`.
+    fn clash(tag: &str, incoming: &[&str]) -> (PathBuf, Vec<PathBuf>, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("ashd-fm-undo-{}-{tag}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let (from, out) = (dir.join("in"), dir.join("out"));
+        fs::create_dir_all(&from).unwrap();
+        fs::create_dir_all(&out).unwrap();
+        fs::write(out.join("a.txt"), "old").unwrap();
+        let sources = incoming.iter().map(|name| from.join(name)).collect::<Vec<_>>();
+        for src in &sources {
+            fs::write(src, "new").unwrap();
+        }
+        (dir, sources, out)
+    }
+
+    fn names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> =
+            fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        names.sort();
+        names
+    }
+
+    fn run(sources: &[PathBuf], out: &Path, kind: TransferKind) -> Outcome {
+        transfer::run_transfer(sources, out, kind, &Control::default(), &mut Replacing).unwrap()
+    }
+
+    #[test]
+    fn the_toast_says_what_was_replaced() {
+        let two = [PathBuf::from("/in/a.txt"), PathBuf::from("/in/b.txt")];
+        let mut outcome = Outcome { items: 2, files: 2, ..Default::default() };
+        assert_eq!(done_text(TransferKind::Copy, &two, &outcome, false), "Copied 2 files");
+        outcome.gave_way = 1;
+        assert_eq!(done_text(TransferKind::Copy, &two, &outcome, false), "Copied 2 files, 1 replaced");
+        outcome.skipped = 3;
+        assert_eq!(done_text(TransferKind::Move, &two, &outcome, false), "Moved 2 files, 1 replaced, 3 skipped");
+        let one = Outcome { items: 1, files: 1, gave_way: 1, ..Default::default() };
+        assert_eq!(done_text(TransferKind::Copy, &two[..1], &one, false), "Copied a.txt, 1 replaced");
+        // A folder merged into one that was there: what gave way inside is counted.
+        let merged = Outcome { items: 1, files: 214, gave_way: 12, replaced: 1, ..Default::default() };
+        assert_eq!(done_text(TransferKind::Copy, &two[..1], &merged, false), "Copied a.txt, 12 replaced");
+    }
+
+    #[test]
+    fn undo_is_offered_only_when_it_undoes_everything() {
+        let created = vec![PathBuf::from("/out/new.txt")];
+        let over = vec![(PathBuf::from("/in/a.txt"), PathBuf::from("/out/a.txt"))];
+        // Nothing gave way: as ever.
+        let mut plain = Outcome { created: created.clone(), undoable: true, ..Default::default() };
+        assert!(matches!(undo_for(TransferKind::Copy, &mut plain), Some(UndoOp::Created(paths, _)) if paths == created));
+        let mut moved = Outcome { created: created.clone(), moved: over.clone(), undoable: true, ..Default::default() };
+        assert!(matches!(undo_for(TransferKind::Move, &mut moved), Some(UndoOp::Moved(pairs, _)) if pairs == over));
+        // Something gave way for good: no Undo, not even for what was new beside it.
+        let mut lost = Outcome { created, over, undoable: false, ..Default::default() };
+        assert!(undo_for(TransferKind::Copy, &mut lost).is_none());
+        // Nothing was done.
+        assert!(undo_for(TransferKind::Copy, &mut Outcome { undoable: true, ..Default::default() }).is_none());
+    }
+
+    #[test]
+    fn undo_puts_back_what_a_copy_replaced() {
+        let (dir, sources, out) = clash("copy", &["a.txt"]);
+        let mut outcome = run(&sources, &out, TransferKind::Copy);
+        assert_eq!(done_text(TransferKind::Copy, &sources, &outcome, false), "Copied a.txt, 1 replaced");
+        assert_eq!(fs::read_to_string(out.join("a.txt")).unwrap(), "new");
+        let op = undo_for(TransferKind::Copy, &mut outcome).expect("the old file is kept: Undo is offered");
+        assert_eq!(first_back(&op, &out), Some(out.join("a.txt")));
+        assert_eq!(undo_transfer(op), Ok(1));
+        assert_eq!(names(&out), ["a.txt"]);
+        assert_eq!(fs::read_to_string(out.join("a.txt")).unwrap(), "old");
+        assert_eq!(fs::read_to_string(&sources[0]).unwrap(), "new");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn undo_puts_back_what_a_move_replaced() {
+        let (dir, sources, out) = clash("move", &["a.txt", "b.txt"]);
+        let mut outcome = run(&sources, &out, TransferKind::Move);
+        assert_eq!(done_text(TransferKind::Move, &sources, &outcome, false), "Moved 2 files, 1 replaced");
+        assert_eq!((names(&dir.join("in")).len(), fs::read_to_string(out.join("a.txt")).unwrap()), (0, "new".into()));
+        let op = undo_for(TransferKind::Move, &mut outcome).expect("the old file is kept: Undo is offered");
+        assert_eq!(undo_transfer(op), Ok(2));
+        assert_eq!(names(&dir.join("in")), ["a.txt", "b.txt"]);
+        assert_eq!(names(&out), ["a.txt"]);
+        assert_eq!(fs::read_to_string(out.join("a.txt")).unwrap(), "old");
+        assert_eq!(fs::read_to_string(&sources[0]).unwrap(), "new");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn what_was_kept_goes_when_the_offer_goes() {
+        let (dir, sources, out) = clash("drop", &["a.txt"]);
+        let mut outcome = run(&sources, &out, TransferKind::Copy);
+        let op = undo_for(TransferKind::Copy, &mut outcome).unwrap();
+        assert_eq!(names(&out).len(), 2, "the new a.txt, and the old one in a folder of ours");
+        // The toast went away, or another took its place.
+        drop(op);
+        for _ in 0..200 {
+            if names(&out).len() == 1 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(names(&out), ["a.txt"]);
+        assert_eq!(fs::read_to_string(out.join("a.txt")).unwrap(), "new");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_merged_folder_has_no_undo_and_the_toast_says_what_gave_way() {
+        let (dir, _, out) = clash("merge", &[]);
+        let src = dir.join("in/d");
+        fs::create_dir_all(&src).unwrap();
+        fs::create_dir_all(out.join("d")).unwrap();
+        for (path, text) in [(src.join("same"), "new"), (src.join("more"), "new"), (out.join("d/same"), "old")] {
+            fs::write(path, text).unwrap();
+        }
+        let sources = [src, dir.join("in/fresh.txt")];
+        fs::write(&sources[1], "new").unwrap();
+        let mut outcome = run(&sources, &out, TransferKind::Copy);
+        assert_eq!(done_text(TransferKind::Copy, &sources, &outcome, false), "Copied 3 files, 1 replaced");
+        // fresh.txt alone could be undone; that would not be the Undo of this job.
+        assert!(undo_for(TransferKind::Copy, &mut outcome).is_none());
+        assert_eq!(names(&out), ["a.txt", "d", "fresh.txt"]);
+        fs::remove_dir_all(dir).unwrap();
     }
 }
