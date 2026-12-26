@@ -266,19 +266,25 @@ pub fn lit_border(radius: Pixels, cx: &App) -> Div {
     let t = theme(cx);
     let radius = f32::from(radius);
     let light = t.fg_strong;
-    let at = |y: f32| if y < 1. { light } else { alpha(light, 0.55 * (1. - (y - 2.).max(0.) / (EDGE_FALL - 2.))) };
-    // One colour per border, so the corners are cut into slices that get darker.
-    let cuts = [0., 1., 2., 4., 7., 10., radius.max(11.)];
+    // One colour per border, so the corners are cut into slices that get darker. At a scale of 1.5
+    // a cut can miss a row of pixels. Along the arc of a large corner nobody sees that, on the
+    // straight side below a small one it is a hole in the line: there the slices end with the
+    // corner, and reach 1 px under the next one (so their colours are solid).
+    let small = radius < 10.;
+    let cuts: &[f32] = if small { &[0., 1., radius] } else { &[0., 1., 2., 4., 7., 10., radius.max(11.)] };
+    let under = if small { 1. } else { 0. };
+    let tone = |a: f32| if small { t.frame.blend(alpha(light, a)) } else { alpha(light, a) };
+    let at = |y: f32| if y < 1. { light } else { tone(0.55 * (1. - (y - 2.).max(0.) / (EDGE_FALL - 2.))) };
     let slices = cuts.windows(2).map(|cut| {
         let (top, bottom) = (cut[0], cut[1]);
-        div().absolute().left_0().right_0().top(px(top)).h(px(bottom - top)).overflow_hidden().child(
+        div().absolute().left_0().right_0().top(px(top)).h(px(bottom - top + under)).overflow_hidden().child(
             div()
                 .absolute()
                 .left_0()
                 .right_0()
                 .top(px(-top))
-                // Corners are never rounder than half the height, and the sides reach the last cut.
-                .h(px((radius * 2.).max(cuts[cuts.len() - 1])))
+                // Corners are never rounder than half the height.
+                .h(px(radius * 2.))
                 .border_t_1()
                 .border_l_1()
                 .border_r_1()
@@ -291,7 +297,7 @@ pub fn lit_border(radius: Pixels, cx: &App) -> Div {
         div().absolute().top(px(from)).h(px(EDGE_FALL - from)).w(px(1.)).bg(linear_gradient(
             180.,
             linear_color_stop(at(from), 0.),
-            linear_color_stop(alpha(light, 0.), 1.),
+            linear_color_stop(tone(0.), 1.),
         ))
     };
     let whole = || div().absolute().top(px(-1.)).left(px(-1.)).right(px(-1.)).bottom(px(-1.));
