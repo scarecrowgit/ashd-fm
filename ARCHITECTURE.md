@@ -71,7 +71,7 @@ window. Each region is a module exposing:
    `let task = cx.background_spawn(async move { … }); cx.spawn(async move |this, cx| { let r = task.await; this.update(cx, |this, cx| { …; cx.notify() }).ok(); }).detach();`
    (see `FmApp::load_active`, `preview::on_cursor_changed`).
 5. Never hard-code a colour, font or radius: `let t = theme(cx).clone();` then `t.accent`,
-   `t.font_mono.clone()`, `t.radius_control` … Layout constants live in `theme.rs`.
+   `t.font_mono.clone()`, `t.corners.control` … Layout constants live in `theme.rs`.
 6. **Do not launch the app** (it opens a window on the user's live desktop and other agents
    are working in parallel). Verify with `cargo build` + `cargo clippy` and by reading your
    code against the spec. The integrator runs it.
@@ -80,15 +80,17 @@ window. Each region is a module exposing:
 
 ## Shared kit
 
-- `theme.rs` — `Theme` global (Lumen and Ash; they differ in colours only), text sizes
+- `theme.rs` — `Theme` global (Lumen and Ash; they differ in colours, and in how strict the corners and icons are), text sizes
   `TEXT_*`, `columns(width, picking)` (which side columns a window shows, and how wide),
   `DUR_*`, easing fns (`ease_standard/enter/exit`), `t.scrim()`. Colour roles: `fg_strong`
   (titles, the current item), `fg`, `fg_muted`, `fg_subtle` (meta, labels); `line` (hairlines,
   selected rows), `frame` (borders of controls and popups), `line_strong` (hovered or focused
   borders); `accent` is light, not a text colour. `t.spectrum` (violet, blue, teal, amber,
   coral) is only for tags, git marks, shares of a whole and the loading line, never for a
-  state, a button or text. Corners: `radius_sm` 5, `radius_row` 8, `radius_control` 10,
-  `radius_panel` 14. No shadows. Font weights 400 and 500 only.
+  state, a button or text. Corners by role: `t.corners.{panel, menu, control, row, picture, rename,
+  key, thumb, tick_box, share_end, share}`, never a number in a view. In Lumen they and the icons
+  follow `ASHD_STRICT=0|1|2` (read once at start, unset is 2: square and sharp; 0 is the look as
+  first designed). No shadows. Font weights 400 and 500 only.
 - `ui.rs` — text: `label` (mono 11 caps), `title` (26), `small` (13), `num` / `mono` (12),
   `link`; `keycap`, `key_hint`; `button` (40 high) and `button_small` (32) with
   `ButtonKind::{Primary,Secondary,Ghost}`; `icon_button` (34), `icon_button_sized`,
@@ -96,7 +98,8 @@ window. Each region is a module exposing:
   row's edge), `share_line` / `share_fill` (a line lit as far as a fraction), `card_frame` +
   `lit_border` (every card: the frame, and its lit border as the last child), `tip` (small
   floating box); `hline`, `alpha(color, a)`.
-- `icons.rs` — `icon(Icon::Folder, 14.).text_color(t.fg_muted)`; `FileType::icon()`.
+- `icons.rs` — `icon(Icon::Folder, 14.).text_color(t.fg_muted)`; `FileType::icon()`. Draw a new
+  icon in `assets/icons/`, then run `python3 assets/make-strict-icons.py` for its stricter copies.
 - `fs_model.rs` — `Entry`, `FileType`, `read_dir`, `SortSpec`, `format_size`, `format_mtime`,
   `format_perms`, `display_path` (`~/…`), `expand_path`, `home_dir`, `trash_dir`.
 - `text_input.rs` — `TextInput` entity + `TextInputEvent::{Changed,Submit,Cancel,Tab,Up,Down}`;

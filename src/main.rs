@@ -101,7 +101,7 @@ fn main() {
     let options = app::StartOptions { path: start, cursor_on, pick };
 
     Application::new().with_assets(assets::Assets).run(move |cx: &mut App| {
-        cx.set_global(Theme::resolved(theme, cx));
+        Theme::apply(theme, cx);
         actions::bind_keys(cx);
         cx.on_action(|_: &actions::Quit, cx| cx.quit());
 

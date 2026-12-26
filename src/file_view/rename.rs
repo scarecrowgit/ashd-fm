@@ -223,7 +223,7 @@ pub fn field(app: &FmApp, cx: &Context<FmApp>) -> Div {
         .bg(t.bg)
         .border_1()
         .border_color(t.fg_subtle)
-        .rounded(t.radius_sm)
+        .rounded(t.corners.rename)
         .text_color(t.fg_strong)
         .child(app.files.rename_input.clone())
 }
@@ -267,7 +267,7 @@ pub fn tile_note(app: &FmApp, top: f32, to_left: bool, cx: &Context<FmApp>) -> O
         .bg(t.surface)
         .border_1()
         .border_color(t.frame)
-        .rounded(t.radius_row)
+        .rounded(t.corners.row)
         .text_color(t.fg);
     Some(deferred(note).into_any_element())
 }

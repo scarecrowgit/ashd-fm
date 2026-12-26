@@ -207,7 +207,7 @@ pub(super) fn menu(app: &FmApp, window: &Window, cx: &mut Context<FmApp>) -> Opt
         .bg(t.surface)
         .border_1()
         .border_color(t.frame)
-        .rounded(t.radius_control)
+        .rounded(t.corners.menu)
         .occlude()
         .track_focus(&st.focus)
         // Single-letter app keys are bound in `Fm && !TextInput`; claiming the `TextInput`
@@ -238,7 +238,7 @@ pub(super) fn menu(app: &FmApp, window: &Window, cx: &mut Context<FmApp>) -> Opt
                 .flex()
                 .items_center()
                 .gap(px(12.))
-                .rounded(t.radius_row)
+                .rounded(t.corners.row)
                 .text_size(px(theme::TEXT_SMALL))
                 .line_height(px(19.))
                 .text_color(t.fg)

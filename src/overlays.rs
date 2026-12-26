@@ -212,13 +212,13 @@ fn refocus(app: &FmApp, window: &mut Window) {
 /// do not reach the scrim's "click outside" handler.
 fn card(width: f32, content: Div, cx: &App) -> Div {
     let t = theme(cx);
-    card_frame(t.radius_panel, cx)
+    card_frame(t.corners.panel, cx)
         .w(px(width))
         .max_w(relative(0.94))
         .occlude()
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .child(content)
-        .child(lit_border(t.radius_panel, cx))
+        .child(lit_border(t.corners.panel, cx))
 }
 
 /// A dialog that has just opened: the layer fades in while the card comes up by 8 px.
@@ -389,7 +389,7 @@ fn render_toast(app: &FmApp, window: &Window, cx: &mut Context<FmApp>) -> Option
         .bg(t.surface)
         .border_1()
         .border_color(t.frame)
-        .rounded(t.radius_control)
+        .rounded(t.corners.menu)
         .text_size(px(theme::TEXT_SMALL))
         .line_height(px(19.))
         .text_color(t.fg_strong)
@@ -615,7 +615,7 @@ fn render_jobs(app: &FmApp, window: &Window, cx: &mut Context<FmApp>) -> Option<
 
     let width = JOBS_W.min(f32::from(window.viewport_size().width) - 2. * JOBS_LEFT);
     Some(
-        card_frame(t.radius_panel, cx)
+        card_frame(t.corners.panel, cx)
             .absolute()
             .left(px(JOBS_LEFT))
             .bottom(px(above_footer(app)))
@@ -633,7 +633,7 @@ fn render_jobs(app: &FmApp, window: &Window, cx: &mut Context<FmApp>) -> Option<
                     .child(ops::plural(count as u64, "job")),
             )
             .child(list)
-            .child(lit_border(t.radius_panel, cx))
+            .child(lit_border(t.corners.panel, cx))
             .into_any_element(),
     )
 }

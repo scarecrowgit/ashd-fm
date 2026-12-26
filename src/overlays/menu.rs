@@ -1079,7 +1079,7 @@ fn panel(
             .flex()
             .items_center()
             .gap(px(12.))
-            .rounded(t.radius_row)
+            .rounded(t.corners.row)
             .text_size(px(theme::TEXT_SMALL))
             .line_height(px(19.))
             .text_color(if lit { t.fg_strong } else { t.fg })
@@ -1104,7 +1104,7 @@ fn panel(
         .bg(t.surface)
         .border_1()
         .border_color(t.frame)
-        .rounded(t.radius_control)
+        .rounded(t.corners.menu)
         .occlude()
         // Clicks inside the menu are not "outside" clicks.
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())

@@ -788,7 +788,7 @@ impl FmApp {
     }
 
     pub fn set_theme(&mut self, name: theme::ThemeName, cx: &mut Context<Self>) {
-        cx.set_global(Theme::resolved(name, cx));
+        Theme::apply(name, cx);
         cx.refresh_windows();
     }
 

@@ -469,14 +469,14 @@ fn bar(state: &SpaceState, rows: &[Row], cx: &Context<FmApp>) -> AnyElement {
         .gap(px(3.))
         .h(px(6.))
         .mb(px(26.))
-        .when(pieces.is_empty(), |d| d.rounded(px(3.)).bg(t.line))
+        .when(pieces.is_empty(), |d| d.rounded(t.corners.share_end).bg(t.line))
         .children(pieces.into_iter().map(|ix| {
             let mut piece = div()
                 .h_full()
                 .min_w(px(4.))
-                .rounded(px(1.))
-                .when(ends.0 == Some(ix), |d| d.rounded_l(px(3.)))
-                .when(ends.1 == Some(ix), |d| d.rounded_r(px(3.)))
+                .rounded(t.corners.share)
+                .when(ends.0 == Some(ix), |d| d.rounded_l(t.corners.share_end))
+                .when(ends.1 == Some(ix), |d| d.rounded_r(t.corners.share_end))
                 .bg(t.spectrum[ix % t.spectrum.len()]);
             // Parts of 100, not of 1: weights that add up to less than 1 leave a gap.
             piece.style().flex_grow = Some(rows[ix].share * 100.);

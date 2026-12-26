@@ -348,7 +348,7 @@ fn drag_handle(app: &FmApp, el: Stateful<Div>, entry: &Entry, look: &Look, f: &F
 /// Used by the folder above in the header and by sidebar places.
 pub fn as_drop_target(app: &FmApp, el: Stateful<Div>, target: Target, cx: &mut Context<FmApp>) -> Stateful<Div> {
     let rim = dnd::is_lit(app, &target, cx)
-        .then(|| dnd::outline(theme(cx), target.spot, app.files.drop.generation, 0.));
+        .then(|| dnd::outline(theme(cx), target.spot, app.files.drop.generation, px(0.)));
     dnd::offers(el.relative().children(rim), target, cx)
 }
 
@@ -533,7 +533,7 @@ fn list_row(app: &FmApp, row: usize, entry: &Entry, f: &Frame, cx: &mut Context<
         })
         .when(ticked, |d| d.child(ui::tick(cx)))
         .when(look.renaming, |d| d.children(rename::row_note(app, PAD_L + COL_ICON + COL_GAP, cx)))
-        .when(look.drop_target, |d| d.child(dnd::outline(t, Spot::Row, app.files.drop.generation, 0.)));
+        .when(look.drop_target, |d| d.child(dnd::outline(t, Spot::Row, app.files.drop.generation, px(0.))));
     wire(el, row, entry, cx).into_any_element()
 }
 
@@ -569,7 +569,7 @@ fn has_thumbnail(entry: &Entry) -> bool {
 }
 
 fn picture(row: usize, entry: &Entry, color: Hsla, t: &Theme) -> Div {
-    let (ic, line) = (entry_icon(entry), t.line);
+    let (ic, line, corner) = (entry_icon(entry), t.line, t.corners.thumb);
     let frame = div().w(px(72.)).h(px(PICTURE_H)).flex_none().flex().items_center().justify_center();
     if !has_thumbnail(entry) {
         return frame.child(icon(ic, 36.).text_color(color));
@@ -579,14 +579,14 @@ fn picture(row: usize, entry: &Entry, color: Hsla, t: &Theme) -> Div {
             .id(("thumb", row))
             .w(px(72.))
             .h(px(44.))
-            .rounded(px(4.))
+            .rounded(t.corners.thumb)
             .flex()
             .items_center()
             .justify_center()
             // Whole, so that the corners seen are the picture's own.
             .object_fit(ObjectFit::Contain)
             .with_loading(move || {
-                states::pulse(div().size_full().rounded(px(4.)).bg(line), "thumb-loading", 0).into_any_element()
+                states::pulse(div().size_full().rounded(corner).bg(line), "thumb-loading", 0).into_any_element()
             })
             .with_fallback(move || icon(ic, 36.).text_color(color).into_any_element()),
     )
@@ -610,7 +610,7 @@ fn grid_tile(app: &FmApp, row: usize, entry: &Entry, f: &Frame, cx: &mut Context
         .flex_col()
         .items_center()
         .gap(px(10.))
-        .rounded(t.radius_row)
+        .rounded(t.corners.row)
         .text_color(if lit { t.fg_strong } else { t.fg })
         .map(|d| match (look.selected, look.cursor) {
             (true, _) => d.bg(t.line),
@@ -636,7 +636,7 @@ fn grid_tile(app: &FmApp, row: usize, entry: &Entry, f: &Frame, cx: &mut Context
                 .child(div().min_w_0().truncate().when(look.cut, |d| d.italic()).child(entry.name.clone())),
         )
     };
-    let el = el.when(look.drop_target, |d| d.child(dnd::outline(t, Spot::Row, app.files.drop.generation, 8.)));
+    let el = el.when(look.drop_target, |d| d.child(dnd::outline(t, Spot::Row, app.files.drop.generation, t.corners.row)));
     let el = drag_handle(app, el, entry, &look, f, cx);
     wire(el, row, entry, cx).into_any_element()
 }
@@ -843,6 +843,6 @@ pub fn render(app: &mut FmApp, window: &mut Window, cx: &mut Context<FmApp>) -> 
         .when(show_header, |d| d.child(list_header(app, cx)))
         .child(div().flex_1().min_h_0().child(body))
         .children(marquee::overlay(app, window, cx))
-        .children(dnd::is_lit(app, &here, cx).then(|| dnd::outline(theme(cx), here.spot, app.files.drop.generation, 0.)))
+        .children(dnd::is_lit(app, &here, cx).then(|| dnd::outline(theme(cx), here.spot, app.files.drop.generation, px(0.))))
         .into_any_element()
 }

@@ -419,14 +419,14 @@ pub fn render(app: &mut FmApp, window: &mut Window, cx: &mut Context<FmApp>) -> 
         .occlude()
         .opacity(opacity)
         .child(
-            ui::card_frame(t.radius_panel, cx)
+            ui::card_frame(t.corners.panel, cx)
                 .size_full()
                 .flex()
                 .flex_col()
                 .child(header)
                 .child(body)
                 .child(footer)
-                .child(ui::lit_border(t.radius_panel, cx)),
+                .child(ui::lit_border(t.corners.panel, cx)),
         );
 
     let scrim = t.scrim();
@@ -603,7 +603,7 @@ fn markdown_body(blocks: &[MdBlock], body_w: f32, ql: &QuickLookState, t: &Theme
                 .whitespace_nowrap()
                 .border_1()
                 .border_color(t.line)
-                .rounded(t.radius_control)
+                .rounded(t.corners.control)
                 .text_color(t.fg)
                 .children(lines.iter().map(|line| div().h(px(20.)).child(styled_line(line, t)))),
             MdBlock::Quote { text } => div()

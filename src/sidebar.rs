@@ -734,7 +734,7 @@ fn device(ix: usize, m: &Mount, active: bool, t: &Theme, cx: &mut Context<FmApp>
                     .flex()
                     .items_center()
                     .justify_center()
-                    .rounded(t.radius_row)
+                    .rounded(t.corners.row)
                     .invisible()
                     .group_hover(ROW, |s| s.visible())
                     .hover(move |s| s.bg(hover_bg))

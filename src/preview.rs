@@ -601,7 +601,7 @@ fn image(path: &Path, width: u32, height: u32, file_size: u64, pane: f32, t: &Th
             .max_w(px(inner))
             .max_h(px(frame_h))
             // Only a picture that fills the frame has to follow its corners.
-            .rounded(if pic_w + 1. > inner { t.radius_row - px(1.) } else { px(0.) })
+            .rounded(if pic_w + 1. > inner { t.corners.picture - px(1.) } else { px(0.) })
             .object_fit(ObjectFit::Contain)
             .with_fallback(placeholder)
             .into_any_element()
@@ -614,7 +614,7 @@ fn image(path: &Path, width: u32, height: u32, file_size: u64, pane: f32, t: &Th
         .min_h_0()
         .border_1()
         .border_color(t.line)
-        .rounded(t.radius_row)
+        .rounded(t.corners.picture)
         .overflow_hidden()
         .flex()
         .items_center()

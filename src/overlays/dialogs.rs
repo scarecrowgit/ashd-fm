@@ -123,12 +123,12 @@ pub(super) fn on_rename_input_event(
 /// One side of the question. The older of the two is dimmed.
 fn conflict_side(heading: &'static str, info: &FileInfo, older: bool, cx: &App) -> Div {
     let t = theme(cx);
-    const RADIUS: f32 = 8.;
+    let radius = t.corners.picture;
     let faded = if older { 0.45 } else { 1. };
     let picture = if info.dims.is_some() {
         // A picture that fills its box is cut straight by it: round the corners with a frame
         // in the colour of the card.
-        let out = px(-RADIUS);
+        let out = -radius;
         div()
             .relative()
             .size_full()
@@ -141,9 +141,9 @@ fn conflict_side(heading: &'static str, info: &FileInfo, older: bool, cx: &App) 
                     .left(out)
                     .right(out)
                     .bottom(out)
-                    .border(px(RADIUS))
+                    .border(radius)
                     .border_color(t.surface)
-                    .rounded(px(2. * RADIUS)),
+                    .rounded(radius * 2.),
             )
     } else {
         div()
@@ -154,7 +154,7 @@ fn conflict_side(heading: &'static str, info: &FileInfo, older: bool, cx: &App) 
             .bg(t.bg)
             .border_1()
             .border_color(t.line)
-            .rounded(px(RADIUS))
+            .rounded(radius)
             .opacity(faded)
             .child(icon(FileType::from_name(&info.name, info.is_dir).icon(), 24.).text_color(t.fg_muted))
     };
@@ -181,7 +181,7 @@ fn conflict_side(heading: &'static str, info: &FileInfo, older: bool, cx: &App) 
 /// A box that is ticked or not, 14×14 in a 32 px high row.
 fn check(id: &'static str, text: String, on: bool, cx: &App) -> Stateful<Div> {
     let t = theme(cx);
-    let mark = div().size(px(14.)).flex_none().rounded(px(4.));
+    let mark = div().size(px(14.)).flex_none().rounded(t.corners.tick_box);
     div()
         .id(id)
         .h(px(32.))
@@ -551,7 +551,7 @@ pub(super) fn render_properties(app: &FmApp, cx: &mut Context<FmApp>) -> Option<
             .flex_none()
             .items_center()
             .justify_center()
-            .rounded(t.radius_row)
+            .rounded(t.corners.row)
             .cursor_pointer()
             .map(|d| if is_on { d.bg(pressed) } else { d.hover(move |s| s.bg(hovered)) })
             .child(div().size(px(9.)).rounded_full().bg(t.spectrum[ix % t.spectrum.len()]))

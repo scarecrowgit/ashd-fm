@@ -540,9 +540,9 @@ fn popup(app: &FmApp, t: &Theme, cx: &mut Context<FmApp>) -> Option<AnyElement> 
     if !st.editing || !st.popup_visible() {
         return None;
     }
-    let row = || div().min_h(px(36.)).px(px(12.)).py(px(6.)).flex().items_center().gap(px(12.)).rounded(t.radius_row);
+    let row = || div().min_h(px(36.)).px(px(12.)).py(px(6.)).flex().items_center().gap(px(12.)).rounded(t.corners.row);
     let mut panel = keep_focus(
-        ui::card_frame(t.radius_control, cx)
+        ui::card_frame(t.corners.menu, cx)
             .absolute()
             .top(px(POPUP_TOP))
             .left(px(-12.))
@@ -622,7 +622,7 @@ fn popup(app: &FmApp, t: &Theme, cx: &mut Context<FmApp>) -> Option<AnyElement> 
             app.focus_list(window);
         }),
     );
-    let panel = panel.child(keys.child(esc)).child(ui::lit_border(t.radius_control, cx));
+    let panel = panel.child(keys.child(esc)).child(ui::lit_border(t.corners.menu, cx));
 
     Some(
         panel

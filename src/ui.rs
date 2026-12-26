@@ -79,7 +79,7 @@ pub fn keycap(text: impl Into<SharedString>, cx: &App) -> Div {
         .justify_center()
         .border_1()
         .border_color(t.frame)
-        .rounded(t.radius_sm)
+        .rounded(t.corners.key)
         .font_family(t.font_mono.clone())
         .text_size(px(11.))
         .line_height(px(18.))
@@ -128,7 +128,7 @@ fn icon_button_base(
         .flex_none()
         .items_center()
         .justify_center()
-        .rounded(t.radius_row)
+        .rounded(t.corners.row)
         .cursor_pointer()
         .map(|d| if pressed { d.bg(line) } else { d.hover(move |s| s.bg(hover_bg)).active(move |s| s.bg(line)) })
         .child(
@@ -151,7 +151,7 @@ pub enum ButtonKind {
 /// Text button, 40 high, sans 14/500. Add `.on_click(..)` yourself.
 pub fn button(id: impl Into<ElementId>, text: impl Into<SharedString>, kind: ButtonKind, cx: &App) -> Stateful<Div> {
     let t = theme(cx);
-    button_base(id, text, kind, cx).h(px(40.)).px(px(16.)).rounded(t.radius_control).text_size(px(theme::TEXT_BASE))
+    button_base(id, text, kind, cx).h(px(40.)).px(px(16.)).rounded(t.corners.control).text_size(px(theme::TEXT_BASE))
 }
 
 /// Text button, 32 high, sans 13/500: in bars and panes.
@@ -162,7 +162,7 @@ pub fn button_small(
     cx: &App,
 ) -> Stateful<Div> {
     let t = theme(cx);
-    button_base(id, text, kind, cx).h(px(32.)).px(px(12.)).rounded(t.radius_row).text_size(px(theme::TEXT_SMALL))
+    button_base(id, text, kind, cx).h(px(32.)).px(px(12.)).rounded(t.corners.row).text_size(px(theme::TEXT_SMALL))
 }
 
 fn button_base(id: impl Into<ElementId>, text: impl Into<SharedString>, kind: ButtonKind, cx: &App) -> Stateful<Div> {
@@ -212,7 +212,7 @@ pub fn field(focused: bool, cx: &App) -> Div {
         .bg(t.bg)
         .border_1()
         .border_color(if focused { t.line_strong } else { t.frame })
-        .rounded(t.radius_control)
+        .rounded(t.corners.control)
         .text_size(px(theme::TEXT_BASE))
         .text_color(t.fg_strong)
 }
@@ -277,8 +277,8 @@ pub fn lit_border(radius: Pixels, cx: &App) -> Div {
                 .left_0()
                 .right_0()
                 .top(px(-top))
-                // Corners are never rounder than half the height.
-                .h(px(radius * 2.))
+                // Corners are never rounder than half the height, and the sides reach the last cut.
+                .h(px((radius * 2.).max(cuts[cuts.len() - 1])))
                 .border_t_1()
                 .border_l_1()
                 .border_r_1()
@@ -325,7 +325,7 @@ pub fn tip(cx: &App) -> Div {
         .bg(t.surface)
         .border_1()
         .border_color(t.frame)
-        .rounded(t.radius_row)
+        .rounded(t.corners.row)
         .font_family(t.font_sans.clone())
         .text_size(px(theme::TEXT_SMALL))
         .line_height(px(19.))

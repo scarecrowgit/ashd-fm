@@ -1,6 +1,8 @@
 //! Design tokens as a GPUI global: the two themes, sizes, motion. Never hard-code hex in views:
 //! read `theme(cx)` (or `cx.global::<Theme>()`) and use its fields.
 
+use std::sync::OnceLock;
+
 use gpui::{App, Global, Hsla, Pixels, SharedString, px, rgb};
 
 // ── layout constants ──────────────────────────────────────────────────────────
@@ -115,14 +117,67 @@ pub struct Theme {
     pub syn_comment: Hsla,
     pub font_sans: SharedString,
     pub font_mono: SharedString,
-    /// Keycaps, the rename field (5).
-    pub radius_sm: Pixels,
-    /// Rows, icon buttons, small buttons (8).
-    pub radius_row: Pixels,
-    /// Buttons, fields, menus (10).
-    pub radius_control: Pixels,
-    /// Cards and dialogs (14).
-    pub radius_panel: Pixels,
+    pub corners: Corners,
+    /// Which drawings of the icons go with it, see [`crate::icons::use_set`].
+    pub icon_set: usize,
+}
+
+/// Corner radii by what the corner belongs to. The numbers are in [`Corners::strict`].
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Corners {
+    /// Dialogs and cards that float over the window.
+    pub panel: Pixels,
+    /// Menus, the toast, the completions under the path field.
+    pub menu: Pixels,
+    /// Buttons, fields, blocks inside a card.
+    pub control: Pixels,
+    /// Rows, tiles, icon buttons, small buttons, tooltips.
+    pub row: Pixels,
+    /// The frame of a picture or of what stands in for it.
+    pub picture: Pixels,
+    /// The field a name is edited in.
+    pub rename: Pixels,
+    /// Keycaps.
+    pub key: Pixels,
+    /// Pictures in the grid.
+    pub thumb: Pixels,
+    /// A box that is ticked or not.
+    pub tick_box: Pixels,
+    /// Shares of a whole: the outer ends of the bar, and the ends between two shares.
+    pub share_end: Pixels,
+    pub share: Pixels,
+}
+
+impl Corners {
+    /// Corners of the Lumen design: 0 as first designed, 1 tighter, 2 strict.
+    /// Points of light (tag dots, the dots of "Where did the space go?") are round in all three.
+    fn strict(level: usize) -> Self {
+        let by = |radii: [f32; 3]| px(radii[level.min(2)]);
+        Corners {
+            panel: by([14., 8., 4.]),
+            menu: by([10., 8., 4.]),
+            control: by([10., 6., 2.]),
+            row: by([8., 4., 2.]),
+            picture: by([8., 4., 2.]),
+            rename: by([5., 4., 2.]),
+            key: by([5., 3., 0.]),
+            thumb: by([4., 3., 0.]),
+            tick_box: by([4., 2., 0.]),
+            share_end: by([3., 1., 0.]),
+            share: by([1., 1., 0.]),
+        }
+    }
+}
+
+/// How strict the corners and icons of the Lumen design are: `ASHD_STRICT=0|1|2`, read once.
+/// Unset (or not a number) is 2.
+fn strict_level() -> usize {
+    static LEVEL: OnceLock<usize> = OnceLock::new();
+    *LEVEL.get_or_init(|| level_from(std::env::var("ASHD_STRICT").ok().as_deref()))
+}
+
+fn level_from(value: Option<&str>) -> usize {
+    value.and_then(|v| v.trim().parse().ok()).unwrap_or(2).min(2)
 }
 
 impl Global for Theme {}
@@ -138,7 +193,8 @@ fn c(hex: u32) -> Hsla {
 }
 
 impl Theme {
-    /// Layout, sizes, type and corners are the same in both themes; only colours differ.
+    /// Layout, sizes and type are the same in both themes. Colours differ, and only Lumen has
+    /// stricter corners and icons (`ASHD_STRICT`).
     pub fn get(name: ThemeName) -> Self {
         let base = Theme {
             name,
@@ -166,10 +222,8 @@ impl Theme {
             syn_comment: c(0x808080),
             font_sans: "Geist".into(),
             font_mono: "Geist Mono".into(),
-            radius_sm: px(5.),
-            radius_row: px(8.),
-            radius_control: px(10.),
-            radius_panel: px(14.),
+            corners: Corners::strict(strict_level()),
+            icon_set: strict_level(),
         };
         match name {
             ThemeName::Lumen => base,
@@ -196,6 +250,8 @@ impl Theme {
                 syn_string: c(0xC2BEB4),
                 syn_number: c(0xDAD7CF),
                 syn_comment: c(0x8A877F),
+                corners: Corners::strict(0),
+                icon_set: 0,
                 ..base
             },
         }
@@ -225,6 +281,13 @@ impl Theme {
             &["Inter", "Inter Variable", "Geist", "IBM Plex Sans", "Noto Sans", "DejaVu Sans", "Liberation Sans", "Cantarell"],
         );
         theme
+    }
+
+    /// Makes `name` the theme of the application.
+    pub fn apply(name: ThemeName, cx: &mut App) {
+        let theme = Self::resolved(name, cx);
+        crate::icons::use_set(theme.icon_set);
+        cx.set_global(theme);
     }
 
     /// The veil between the window and a dialog.
@@ -281,6 +344,23 @@ mod tests {
         assert_eq!(ThemeName::from_label("moss"), None);
         assert_eq!(ThemeName::Ash.next(), ThemeName::Lumen);
         assert_eq!(ThemeName::Lumen.next(), ThemeName::Ash);
+    }
+
+    #[test]
+    fn strict_is_the_default_and_only_for_lumen() {
+        assert_eq!(level_from(None), 2);
+        assert_eq!(level_from(Some("0")), 0);
+        assert_eq!(level_from(Some("1")), 1);
+        assert_eq!(level_from(Some("7")), 2);
+        assert_eq!(level_from(Some("soft")), 2);
+        let ash = Theme::get(ThemeName::Ash);
+        assert_eq!((ash.corners, ash.icon_set), (Corners::strict(0), 0));
+        let radii = |level| {
+            let c = Corners::strict(level);
+            [c.panel, c.control, c.row, c.key].map(f32::from)
+        };
+        assert_eq!(radii(0), [14., 10., 8., 5.]);
+        assert_eq!(radii(2), [4., 2., 2., 0.]);
     }
 
     #[test]

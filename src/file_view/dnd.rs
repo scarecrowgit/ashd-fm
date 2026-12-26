@@ -597,15 +597,15 @@ fn to_drag_icon(pixmap: tiny_skia::Pixmap, scale: u32) -> ExternalDragIcon {
 
 /// Lit rim of a drop target, `radius` its corners. If a drag held there opens the folder, a faint
 /// light swells in just before.
-pub fn outline(t: &Theme, spot: Spot, generation: usize, radius: f32) -> AnyElement {
+pub fn outline(t: &Theme, spot: Spot, generation: usize, radius: Pixels) -> AnyElement {
     let light = t.fg_strong;
     let rim = div()
         .absolute()
         .inset_0()
-        .rounded(px(radius))
+        .rounded(radius)
         .border_1()
         .border_color(alpha(light, 0.35))
-        .child(div().absolute().top(px(-1.)).left(px(radius * 0.7)).right(px(radius * 0.7)).h(px(1.)).bg(light));
+        .child(div().absolute().top(px(-1.)).left(radius * 0.7).right(radius * 0.7).h(px(1.)).bg(light));
     if !spot.springs_open() {
         return rim.into_any_element();
     }
