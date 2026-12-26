@@ -7,7 +7,6 @@ the same in both.
 import math, pathlib, re, xml.etree.ElementTree as ET
 HERE = pathlib.Path(__file__).parent
 P = lambda *d: "".join(f'<path d="{x}"/>' for x in d)
-DOT = lambda x, y, s=2.4: f'<rect x="{x-s/2:g}" y="{y-s/2:g}" width="{s:g}" height="{s:g}" fill="#000" stroke="none"/>'
 REDRAWN = {
  "folder": P("M3 5h7l2.5 3H21v11.5H3z"),
  "music": P("M9 14.5V4h11v13h-5v-5h5", "M9 14.5v5H4v-5z"),
@@ -19,7 +18,8 @@ REDRAWN = {
 # strict only: a round point becomes a square one, a rounded triangle a plain one (not "redrawn")
 SMALL = {
  "sliders": P("M4 7h2.5M11.5 7H20M4 17h8.5M17.5 17H20", "M7 5h4v4H7z", "M13 15h4v4h-4z"),
- "more": DOT(5, 12, 2.8) + DOT(12, 12, 2.8) + DOT(19, 12, 2.8),
+ # the shell's `dots`: 2 filled and the stroke around it, 3.6 in all
+ "more": "".join(f'<rect x="{x}" y="11" width="2" height="2" fill="#000"/>' for x in (4, 11, 18)),
 }
 num = lambda v: f"{v:.3f}".rstrip("0").rstrip(".").replace("-0", "-0") or "0"
 
