@@ -54,6 +54,23 @@ window. Each region is a module exposing:
 | `ops.rs` `overlays.rs` | operations, menus, dialogs, toasts, key hints §6–7 | ops agent |
 | `overlays/opener.rs` | what a file opens in, and what the button or menu item for it says: the default application, else nvim (text) or imv (pictures) | ops agent |
 
+### Two designs
+
+The design is a property of the theme. `lumen` is drawn by the modules above; `ash` is drawn as the
+application looked before Lumen. State, keys and behaviour are shared, only drawing is doubled:
+
+- `classic.rs` is the old kit (sizes, buttons, keycaps, shadows, how sizes and names were
+  written); `<region>/classic.rs` is how that region was drawn. A child module, so that it reaches
+  the region's private state. The region's `render` asks `theme::is_classic()` and hands over.
+- What a click or a key does belongs to the region, never to one of its two drawings. A new
+  function that warns or protects is drawn in both; any other needs no button in the classic one.
+- Rows, menus and sizes differ, so whatever measures or counts them asks for the design too:
+  `FmApp::columns`, `FmApp::shown_view`, the rubber band, the rows of the sort and context menus.
+- Search results stand in the place of the folder's rows in both. The classic design shows them in a
+  popup under the filter field and the folder (`Tab::held_rows`) behind it.
+- A theme change while the app runs goes through `FmApp::set_theme`.
+- Known differences from the old application: `kit/ash/diffs/FM.md` of the Lumen kit.
+
 ### Rules for parallel work
 
 1. Edit **only the files you own**. You may split your module into more files
@@ -80,7 +97,7 @@ window. Each region is a module exposing:
 
 ## Shared kit
 
-- `theme.rs` — `Theme` global (Lumen and Ash; they differ in colours, and in how strict the corners and icons are), text sizes
+- `theme.rs` — `Theme` global (Lumen and Ash; they differ in colours, fonts, corners and in the design, see "Two designs"), text sizes
   `TEXT_*`, `columns(width, picking)` (which side columns a window shows, and how wide),
   `DUR_*`, easing fns (`ease_standard/enter/exit`), `t.scrim()`. Colour roles: `fg_strong`
   (titles, the current item), `fg`, `fg_muted`, `fg_subtle` (meta, labels); `line` (hairlines,
