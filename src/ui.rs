@@ -269,15 +269,15 @@ pub fn lit_border(radius: Pixels, cx: &App) -> Div {
     // One colour per border, so the corners are cut into slices that get darker. At a scale of 1.5
     // a cut can miss a row of pixels. Along the arc of a large corner nobody sees that, on the
     // straight side below a small one it is a hole in the line: there the slices end with the
-    // corner, and reach 1 px under the next one (so their colours are solid).
+    // corner, and all but the white one reach 1 px under what follows (so their colours are solid).
     let small = radius < 10.;
     let cuts: &[f32] = if small { &[0., 1., radius] } else { &[0., 1., 2., 4., 7., 10., radius.max(11.)] };
-    let under = if small { 1. } else { 0. };
+    let under = |top: f32| if small && top > 0. { 1. } else { 0. };
     let tone = |a: f32| if small { t.frame.blend(alpha(light, a)) } else { alpha(light, a) };
     let at = |y: f32| if y < 1. { light } else { tone(0.55 * (1. - (y - 2.).max(0.) / (EDGE_FALL - 2.))) };
     let slices = cuts.windows(2).map(|cut| {
         let (top, bottom) = (cut[0], cut[1]);
-        div().absolute().left_0().right_0().top(px(top)).h(px(bottom - top + under)).overflow_hidden().child(
+        div().absolute().left_0().right_0().top(px(top)).h(px(bottom - top + under(top))).overflow_hidden().child(
             div()
                 .absolute()
                 .left_0()
