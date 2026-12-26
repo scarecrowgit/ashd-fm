@@ -13,8 +13,8 @@ use std::{
 };
 
 use gpui::{
-    ClipboardItem, Context, FocusHandle, Focusable, KeyContext, UniformListScrollHandle,
-    ScrollStrategy, Window, div, prelude::*, px,
+    AnyElement, ClipboardItem, Context, FocusHandle, Focusable, KeyContext, UniformListScrollHandle,
+    ScrollStrategy, Window, deferred, div, prelude::*, px,
 };
 
 use crate::{
@@ -887,6 +887,13 @@ impl Render for FmApp {
         let t = theme(cx).clone();
         let columns = self.columns(window);
         let is_classic = theme::is_classic();
+        // The classic design draws the results of a search last, over the files. What opens from
+        // them has to come after that.
+        let over_results = is_classic && self.tab().has_results();
+        let on_top = |layer: AnyElement| match over_results {
+            true => deferred(layer).with_priority(2).into_any_element(),
+            false => layer,
+        };
 
         let mut key_context = KeyContext::new_with_defaults();
         key_context.add("Fm");
@@ -1052,8 +1059,8 @@ impl Render for FmApp {
                 false => chrome::footer(self, window, cx),
             })
             // layers above the window content, bottom to top
-            .children(quicklook::render(self, window, cx))
-            .children(overlays::render(self, window, cx))
+            .children(quicklook::render(self, window, cx).map(on_top))
+            .children(overlays::render(self, window, cx).into_iter().map(on_top))
     }
 }
 

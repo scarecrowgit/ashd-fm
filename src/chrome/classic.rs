@@ -106,7 +106,9 @@ pub fn footer(app: &mut FmApp, _window: &mut Window, cx: &mut Context<FmApp>) ->
     if unsafe { libc::geteuid() } == 0 {
         row = row.child(div().font_family(t.font_mono.clone()).text_size(px(11.)).text_color(t.err).child("ROOT"));
     }
-    row = row.child(label(format!("{} items", tab.visible.len()), cx));
+    // Of the folder, also while results of a search hang over it.
+    let count = tab.held_rows(app.sort, app.show_hidden).map_or(tab.visible.len(), |(rows, _)| rows.len());
+    row = row.child(label(format!("{count} items"), cx));
 
     if !tab.selected.is_empty() {
         // A folder's size is not known, and a sum without it would be wrong.
