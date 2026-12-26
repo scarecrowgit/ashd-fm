@@ -1,7 +1,12 @@
-//! Design tokens as a GPUI global: the two themes, sizes, motion. Never hard-code hex in views:
+//! Design tokens as a GPUI global: the two themes, sizes, motion. The design is a property of the
+//! theme: `lumen` is drawn as Lumen, `ash` as the application looked before it (`classic.rs`); the
+//! sizes and motion here are Lumen's. Never hard-code hex in views:
 //! read `theme(cx)` (or `cx.global::<Theme>()`) and use its fields.
 
-use std::sync::OnceLock;
+use std::sync::{
+    OnceLock,
+    atomic::{AtomicBool, Ordering},
+};
 
 use gpui::{App, Global, Hsla, Pixels, SharedString, px, rgb};
 
@@ -149,6 +154,23 @@ pub struct Corners {
 }
 
 impl Corners {
+    fn square() -> Self {
+        let zero = px(0.);
+        Corners {
+            panel: zero,
+            menu: zero,
+            control: zero,
+            row: zero,
+            picture: zero,
+            rename: zero,
+            key: zero,
+            thumb: zero,
+            tick_box: zero,
+            share_end: zero,
+            share: zero,
+        }
+    }
+
     /// Corners of the Lumen design: 0 as first designed, 1 tighter, 2 strict.
     /// Points of light (tag dots, the dots of "Where did the space go?") are round in all three.
     fn strict(level: usize) -> Self {
@@ -188,13 +210,21 @@ pub fn theme(cx: &App) -> &Theme {
     cx.global::<Theme>()
 }
 
+/// The theme in use is drawn in the classic design. A static next to the global, because much of
+/// what depends on it has no context at hand.
+static CLASSIC: AtomicBool = AtomicBool::new(false);
+
+pub fn is_classic() -> bool {
+    CLASSIC.load(Ordering::Relaxed)
+}
+
 fn c(hex: u32) -> Hsla {
     rgb(hex).into()
 }
 
 impl Theme {
-    /// Layout, sizes and type are the same in both themes. Colours differ, and only Lumen has
-    /// stricter corners and icons (`ASHD_STRICT`).
+    /// Stricter corners and icons (`ASHD_STRICT`) are for Lumen only: Ash is square anyway and has
+    /// the icons it always had.
     pub fn get(name: ThemeName) -> Self {
         let base = Theme {
             name,
@@ -237,7 +267,8 @@ impl Theme {
                 fg_strong: c(0xDAD7CF),
                 fg: c(0xDAD7CF),
                 fg_muted: c(0x96938B),
-                fg_subtle: c(0x8A877F),
+                // There were two tones of text, not three.
+                fg_subtle: c(0x96938B),
                 accent: c(0xE0A458),
                 accent_hover: c(0xCF9650),
                 on_accent: c(0x161615),
@@ -250,8 +281,10 @@ impl Theme {
                 syn_string: c(0xC2BEB4),
                 syn_number: c(0xDAD7CF),
                 syn_comment: c(0x8A877F),
-                corners: Corners::strict(0),
-                icon_set: 0,
+                font_sans: "Inter".into(),
+                font_mono: "JetBrains Mono".into(),
+                corners: Corners::square(),
+                icon_set: crate::icons::CLASSIC,
                 ..base
             },
         }
@@ -287,12 +320,16 @@ impl Theme {
     pub fn apply(name: ThemeName, cx: &mut App) {
         let theme = Self::resolved(name, cx);
         crate::icons::use_set(theme.icon_set);
+        CLASSIC.store(name == ThemeName::Ash, Ordering::Relaxed);
         cx.set_global(theme);
     }
 
     /// The veil between the window and a dialog.
     pub fn scrim(&self) -> Hsla {
-        Hsla { a: 0.66, ..self.bg }
+        match self.name {
+            ThemeName::Lumen => Hsla { a: 0.66, ..self.bg },
+            ThemeName::Ash => gpui::hsla(0., 0., 0., 0.55),
+        }
     }
 }
 
@@ -354,7 +391,7 @@ mod tests {
         assert_eq!(level_from(Some("7")), 2);
         assert_eq!(level_from(Some("soft")), 2);
         let ash = Theme::get(ThemeName::Ash);
-        assert_eq!((ash.corners, ash.icon_set), (Corners::strict(0), 0));
+        assert_eq!((ash.corners, ash.icon_set), (Corners::square(), crate::icons::CLASSIC));
         let radii = |level| {
             let c = Corners::strict(level);
             [c.panel, c.control, c.row, c.key].map(f32::from)

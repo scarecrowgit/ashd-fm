@@ -1,6 +1,8 @@
 //! Inline rename (SPEC §6): the name cell of the cursor row / tile becomes a text field with
 //! the stem pre-selected and the extension protected.
 
+pub(super) mod classic;
+
 use std::{fs, path::PathBuf};
 
 use gpui::{AnyElement, Context, Div, Entity, Focusable, Window, deferred, div, prelude::*, px};

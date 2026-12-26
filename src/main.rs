@@ -6,6 +6,7 @@ mod actions;
 mod app;
 mod assets;
 mod chrome;
+mod classic;
 mod file_view;
 mod fs_model;
 mod git;

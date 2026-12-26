@@ -17,7 +17,7 @@ use gpui::{
     canvas, div, point, prelude::*, px,
 };
 
-use super::{GRID_GAP, GRID_PAD, TILE_H};
+use super::classic;
 use crate::{
     app::{FmApp, ViewMode},
     theme::{self, theme},
@@ -159,6 +159,25 @@ fn edge_scroll(app: &FmApp) {
     handle.set_offset(point(offset.x, px(new_y)));
 }
 
+/// Where the rows and tiles of the design in use are.
+struct Metrics {
+    row_h: f32,
+    tile_h: f32,
+    gap: f32,
+    pad: f32,
+    /// Above the first row of tiles, inside the list.
+    top: f32,
+}
+
+fn metrics() -> Metrics {
+    if theme::is_classic() {
+        let (tile_h, gap, pad) = (classic::TILE_H, classic::GRID_GAP, classic::GRID_PAD);
+        Metrics { row_h: crate::classic::ROW_H, tile_h, gap, pad, top: classic::GRID_TOP }
+    } else {
+        Metrics { row_h: theme::ROW_H, tile_h: super::TILE_H, gap: super::GRID_GAP, pad: super::GRID_PAD, top: 0. }
+    }
+}
+
 /// Rows (indices into `tab.visible`) whose box intersects the band.
 fn hits(app: &FmApp, band: &Band) -> Vec<usize> {
     let (bounds, offset) = viewport(app);
@@ -169,10 +188,11 @@ fn hits(app: &FmApp, band: &Band) -> Vec<usize> {
     if count == 0 {
         return Vec::new();
     }
+    let Metrics { row_h, tile_h, gap, pad, top: above } = metrics();
     match app.shown_view() {
         ViewMode::List => {
-            let first = (y0.max(0.) / theme::ROW_H).floor() as usize;
-            let last = (y1.max(0.) / theme::ROW_H).floor() as usize;
+            let first = (y0.max(0.) / row_h).floor() as usize;
+            let last = (y1.max(0.) / row_h).floor() as usize;
             if y1 < 0. || first >= count {
                 return Vec::new();
             }
@@ -181,17 +201,17 @@ fn hits(app: &FmApp, band: &Band) -> Vec<usize> {
         ViewMode::Grid => {
             let columns = app.files.grid_columns.max(1);
             let width = f32::from(bounds.size.width);
-            let tile_w = (width - 2. * GRID_PAD - (columns as f32 - 1.) * GRID_GAP) / columns as f32;
-            let pitch = TILE_H + GRID_GAP;
+            let tile_w = (width - 2. * pad - (columns as f32 - 1.) * gap) / columns as f32;
+            let pitch = tile_h + gap;
             let rows = count.div_ceil(columns);
             let mut out = Vec::new();
             for grid_row in 0..rows {
-                let top = grid_row as f32 * pitch;
-                if top + TILE_H < y0 || top > y1 {
+                let top = above + grid_row as f32 * pitch;
+                if top + tile_h < y0 || top > y1 {
                     continue;
                 }
                 for col in 0..columns {
-                    let left = GRID_PAD + col as f32 * (tile_w + GRID_GAP);
+                    let left = pad + col as f32 * (tile_w + gap);
                     let ix = grid_row * columns + col;
                     if ix < count && left + tile_w >= x0 && left <= x1 {
                         out.push(ix);
@@ -263,6 +283,10 @@ pub fn overlay(app: &FmApp, _window: &Window, cx: &Context<FmApp>) -> Option<Any
     let top = a.y.min(b.y) - area.top();
     let w = (a.x - b.x).abs();
     let h = (a.y - b.y).abs();
+    let (fill, line) = match theme::is_classic() {
+        true => (alpha(t.accent, 0.12), alpha(t.accent, 0.7)),
+        false => (alpha(t.fg_strong, 0.06), t.line_strong),
+    };
     Some(
         div()
             .absolute()
@@ -270,9 +294,9 @@ pub fn overlay(app: &FmApp, _window: &Window, cx: &Context<FmApp>) -> Option<Any
             .top(top)
             .w(w)
             .h(h)
-            .bg(alpha(t.fg_strong, 0.06))
+            .bg(fill)
             .border_1()
-            .border_color(t.line_strong)
+            .border_color(line)
             .into_any_element(),
     )
 }

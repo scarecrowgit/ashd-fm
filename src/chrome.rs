@@ -1,5 +1,7 @@
 //! Window chrome: the tab strip (only with two tabs or more) and the footer.
 
+mod classic;
+
 use std::time::Duration;
 
 use gpui::{AnyElement, Context, MouseButton, SharedString, Window, div, prelude::*, px};
@@ -16,7 +18,10 @@ use crate::{
 
 /// Strip above the header: tab names, the current one white over a lit piece of the hairline.
 /// `None` with a single tab.
-pub fn tabs(app: &mut FmApp, _window: &mut Window, cx: &mut Context<FmApp>) -> Option<AnyElement> {
+pub fn tabs(app: &mut FmApp, window: &mut Window, cx: &mut Context<FmApp>) -> Option<AnyElement> {
+    if theme::is_classic() {
+        return Some(classic::tabs(app, window, cx));
+    }
     if app.tabs.len() < 2 {
         return None;
     }
@@ -135,7 +140,13 @@ fn jobs_fraction(jobs: &[&Job]) -> f32 {
     (jobs.iter().map(|j| j.done_bytes).sum::<u64>() as f64 / total as f64) as f32
 }
 
+/// Classic design: the bar with the most used keys, below the footer.
+pub use classic::hint_bar;
+
 pub fn footer(app: &mut FmApp, window: &mut Window, cx: &mut Context<FmApp>) -> AnyElement {
+    if theme::is_classic() {
+        return classic::footer(app, window, cx);
+    }
     let t = theme(cx).clone();
     let jobs: Vec<&Job> = overlays::panel_jobs(app).collect();
     // What a job says needs the room of the keys where there is not enough for both.

@@ -10,6 +10,8 @@
 //! something is moving) instead of `with_animation`, because enter / exit / full window
 //! overlap and all of them act on the same rectangle.
 
+mod classic;
+
 use std::{
     path::Path,
     sync::Arc,
@@ -263,6 +265,9 @@ pub fn primary_label(app: &FmApp, entry: &Entry) -> SharedString {
 pub fn render(app: &mut FmApp, window: &mut Window, cx: &mut Context<FmApp>) -> Option<AnyElement> {
     if !app.quicklook.open && app.quicklook.closing_at.is_none() {
         return None;
+    }
+    if theme::is_classic() {
+        return classic::render(app, window, cx);
     }
     let t = theme(cx).clone();
     let now = Instant::now();

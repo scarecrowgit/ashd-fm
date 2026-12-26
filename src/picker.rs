@@ -6,6 +6,8 @@
 //! The footer is replaced by a bar: what is asked for, a field with the file name (it can be
 //! edited when saving), Cancel and the accept button. `↵` on a file accepts it, `ctrl+↵` accepts in every mode.
 
+mod classic;
+
 use std::path::PathBuf;
 
 use gpui::{AnyElement, Context, Entity, Focusable, SharedString, Subscription, Window, div, prelude::*, px, relative};
@@ -209,6 +211,9 @@ pub fn render(app: &mut FmApp, window: &mut Window, cx: &mut Context<FmApp>) -> 
     let Some(picker) = app.picker.as_mut() else { return div().into_any_element() };
     if std::mem::take(&mut picker.needs_focus) {
         picker.name_input.focus_handle(cx).focus(window);
+    }
+    if crate::theme::is_classic() {
+        return classic::render(app, window, cx);
     }
     let picker = app.picker.as_ref().unwrap();
     let kind = picker.kind;

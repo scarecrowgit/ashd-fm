@@ -19,7 +19,7 @@ use gpui::{
 
 use crate::{
     actions::*,
-    chrome, file_view,
+    chrome, classic, file_view,
     fs_model::{self, DirError, Entry, SortKey, SortSpec},
     git::{self, GitState},
     ops::{self, OpsState},
@@ -219,6 +219,16 @@ impl Tab {
         self.selected.retain(|p| present.contains(p));
     }
 
+    /// Classic design: while results stand in the place of the folder's rows it shows the folder
+    /// behind them. Its rows (indices into the held entries), and which one the cursor was on.
+    pub fn held_rows(&self, sort: SortSpec, show_hidden: bool) -> Option<(Vec<usize>, usize)> {
+        let held = self.search.as_ref()?.held.as_ref()?;
+        let mut rows: Vec<usize> = (0..held.entries.len()).filter(|ix| show_hidden || !held.entries[*ix].hidden).collect();
+        rows.sort_by(|a, b| sort.compare(&held.entries[*a], &held.entries[*b]));
+        let cursor = rows.iter().position(|ix| Some(&held.entries[*ix].path) == held.cursor.as_ref()).unwrap_or(0);
+        Some((rows, cursor))
+    }
+
     /// header: the rows are what a search found inside folders, not the folder's own.
     pub fn has_results(&self) -> bool {
         self.search.as_ref().is_some_and(|search| search.held.is_some())
@@ -334,7 +344,11 @@ impl FmApp {
 
     /// The side columns shown now, for this window width and the preview toggle.
     pub fn columns(&self, window: &Window) -> theme::Columns {
-        let mut columns = theme::columns(f32::from(window.viewport_size().width), self.picker.is_some());
+        let width = f32::from(window.viewport_size().width);
+        let mut columns = match theme::is_classic() {
+            true => classic::columns(width),
+            false => theme::columns(width, self.picker.is_some()),
+        };
         if !self.show_preview {
             columns.pane = None;
         }
@@ -441,6 +455,10 @@ impl FmApp {
 
     /// The view the files are shown in: always the list while filtering or searching.
     pub fn shown_view(&self) -> ViewMode {
+        if theme::is_classic() {
+            // A filter keeps the grid; the results of a search are a list over it.
+            return if self.tab().has_results() { ViewMode::List } else { self.view_mode };
+        }
         if toolbar::is_finding(self) { ViewMode::List } else { self.view_mode }
     }
 
@@ -449,7 +467,13 @@ impl FmApp {
         let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) else { return };
         let cursor = tab.cursor_entry().map(|e| e.path.clone());
         let Some(search) = tab.search.as_mut().filter(|search| search.held.is_none()) else { return };
-        search.held = Some(toolbar::HeldFolder { entries: std::mem::take(&mut tab.entries), cursor });
+        // The classic design goes on showing the folder where it was scrolled to; the results
+        // scroll on their own.
+        let scroll = tab.scroll.clone();
+        if theme::is_classic() {
+            tab.scroll = UniformListScrollHandle::new();
+        }
+        search.held = Some(toolbar::HeldFolder { entries: std::mem::take(&mut tab.entries), cursor, scroll });
         // A read of the folder that is still running must not replace the results.
         tab.generation += 1;
         tab.visible.clear();
@@ -497,6 +521,7 @@ impl FmApp {
         let tab = self.tab_mut();
         let Some(held) = tab.search.as_mut().and_then(|search| search.held.take()) else { return };
         tab.entries = held.entries;
+        tab.scroll = held.scroll;
         tab.visible.clear();
         tab.selected.clear();
         tab.anchor = None;
@@ -789,6 +814,11 @@ impl FmApp {
 
     pub fn set_theme(&mut self, name: theme::ThemeName, cx: &mut Context<Self>) {
         Theme::apply(name, cx);
+        // The other design has rows of another height, and its menus other rows.
+        let tab = self.tab();
+        tab.scroll.scroll_to_item(tab.cursor, ScrollStrategy::Center);
+        toolbar::on_design_changed(self, cx);
+        overlays::on_design_changed(self);
         cx.refresh_windows();
     }
 
@@ -856,6 +886,7 @@ impl Render for FmApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = theme(cx).clone();
         let columns = self.columns(window);
+        let is_classic = theme::is_classic();
 
         let mut key_context = KeyContext::new_with_defaults();
         key_context.add("Fm");
@@ -872,7 +903,7 @@ impl Render for FmApp {
             .flex()
             .flex_1()
             .min_h_0()
-            .when_some(columns.sidebar, |d, width| d.child(sidebar::render(self, width, cx)))
+            .when_some(columns.sidebar, |d, width| d.child(sidebar::render(self, width, window, cx)))
             .child(
                 div()
                     .flex()
@@ -880,7 +911,7 @@ impl Render for FmApp {
                     .flex_1()
                     .min_w_0()
                     .overflow_hidden()
-                    .children(chrome::tabs(self, window, cx))
+                    .children((!is_classic).then(|| chrome::tabs(self, window, cx)).flatten())
                     .child(toolbar::render(self, window, cx))
                     .child(file_view::render(self, window, cx)),
             )
@@ -909,11 +940,17 @@ impl Render for FmApp {
             .flex()
             .flex_col()
             .overflow_hidden()
-            .bg(t.bg)
             .text_color(t.fg)
             .font_family(t.font_sans.clone())
-            .text_size(px(theme::TEXT_BASE))
-            .line_height(px(21.))
+            .map(|d| match is_classic {
+                true => d
+                    .bg(t.surface_2)
+                    .border_1()
+                    .border_color(if window.is_window_active() { t.accent } else { t.frame })
+                    .text_size(px(13.))
+                    .line_height(px(20.)),
+                false => d.bg(t.bg).text_size(px(theme::TEXT_BASE)).line_height(px(21.)),
+            })
             // shell
             .on_action(cx.listener(|this, _: &Open, _, cx| {
                 if !quicklook::open_primary(this, cx) && !picker::on_open_selection(this, cx) {
@@ -1006,8 +1043,14 @@ impl Render for FmApp {
             // space.rs
             .on_action(cx.listener(space::act_open))
             // layout
+            .children(is_classic.then(|| chrome::tabs(self, window, cx)).flatten())
             .child(body)
-            .child(if self.picker.is_some() { picker::render(self, window, cx) } else { chrome::footer(self, window, cx) })
+            .children(is_classic.then(|| chrome::footer(self, window, cx)))
+            .child(match self.picker.is_some() {
+                true => picker::render(self, window, cx),
+                false if is_classic => chrome::hint_bar(self, window, cx),
+                false => chrome::footer(self, window, cx),
+            })
             // layers above the window content, bottom to top
             .children(quicklook::render(self, window, cx))
             .children(overlays::render(self, window, cx))

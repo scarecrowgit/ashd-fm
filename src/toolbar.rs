@@ -12,6 +12,7 @@
 //! `deferred(..)`, so they paint above the file list, and `.occlude()` so the list underneath
 //! does not see the mouse.
 
+mod classic;
 mod path;
 mod search;
 mod sort;
@@ -46,7 +47,7 @@ pub struct ToolbarState {
 impl ToolbarState {
     pub fn new(window: &mut Window, cx: &mut Context<FmApp>) -> Self {
         let path_input = cx.new(|cx| TextInput::new("", cx));
-        let filter_input = cx.new(|cx| TextInput::new(search::FILTER_PLACEHOLDER, cx));
+        let filter_input = cx.new(|cx| TextInput::new(search::placeholder(false), cx));
         let sort_focus = cx.focus_handle();
         let subscriptions = vec![
             cx.subscribe_in(&path_input, window, path::on_input_event),
@@ -77,6 +78,13 @@ pub fn on_directory_changed(app: &mut FmApp, cx: &mut Context<FmApp>) {
 /// the grid is on.
 pub fn is_finding(app: &FmApp) -> bool {
     search::is_shown(app)
+}
+
+/// The theme has changed, and the design with it.
+pub fn on_design_changed(app: &mut FmApp, cx: &mut Context<FmApp>) {
+    // The rows of the menu are others now.
+    app.toolbar.sort.highlight = None;
+    search::sync_from_tab(app, cx);
 }
 
 /// `esc` cascade: close path edit / completions / sort menu, or leave the search.
@@ -131,12 +139,15 @@ pub fn render(app: &mut FmApp, window: &mut Window, cx: &mut Context<FmApp>) -> 
     let finding = is_finding(app);
     let st = &app.toolbar;
     let stray_focus = (!st.path.editing && st.path.input.read(cx).is_focused(window))
-        || (!finding && st.filter.input.read(cx).is_focused(window))
+        || (!finding && !theme::is_classic() && st.filter.input.read(cx).is_focused(window))
         || (!st.sort.open && st.sort.focus.is_focused(window));
     if stray_focus {
         app.focus_list(window);
     }
 
+    if theme::is_classic() {
+        return classic::render(app, window, cx);
+    }
     let header = div()
         .relative()
         .min_h(px(theme::TOOLBAR_H))

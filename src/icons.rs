@@ -1,6 +1,6 @@
 //! Stroke icons (24 grid, 1.6 stroke). `assets/icons/` are the drawings, with round caps;
 //! `icons-1/` and `icons-2/` are the stricter copies `assets/make-strict-icons.py` writes, see
-//! [`use_set`].
+//! [`use_set`]. `icons-classic/` are the two drawings that were others before Lumen.
 //! Tinted with the element's text colour: `icon(Icon::Folder, 14.).text_color(t.accent)`.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -10,7 +10,10 @@ use gpui::{Svg, prelude::*, px, svg};
 /// The set in use. It belongs to the theme; a static, because an icon is made without a context.
 static SET: AtomicUsize = AtomicUsize::new(0);
 
-/// 0 round, 1 tighter, 2 strict (square ends, no rounded corners).
+/// The round drawings, as they were before Lumen.
+pub const CLASSIC: usize = 3;
+
+/// 0 round, 1 tighter, 2 strict (square ends, no rounded corners), or [`CLASSIC`].
 pub fn use_set(set: usize) {
     SET.store(set, Ordering::Relaxed);
 }
@@ -29,8 +32,13 @@ macro_rules! icons {
             }
 
             fn path_in(self, set: usize) -> &'static str {
+                match (self, set) {
+                    (Icon::Archive, CLASSIC) => return "icons-classic/archive.svg",
+                    (Icon::Disk, CLASSIC) => return "icons-classic/disk.svg",
+                    _ => {}
+                }
                 match self { $(Icon::$variant => match set {
-                    0 => concat!("icons/", $file, ".svg"),
+                    0 | CLASSIC => concat!("icons/", $file, ".svg"),
                     1 => concat!("icons-1/", $file, ".svg"),
                     _ => concat!("icons-2/", $file, ".svg"),
                 }),* }
@@ -65,7 +73,7 @@ mod tests {
     #[test]
     fn every_set_has_every_icon() {
         for icon in Icon::ALL {
-            for (set, ends) in [(0, &["round"][..]), (1, &["butt", "square"]), (2, &["square"])] {
+            for (set, ends) in [(0, &["round"][..]), (1, &["butt", "square"]), (2, &["square"]), (CLASSIC, &["round"])] {
                 let path = icon.path_in(set);
                 let svg = Assets::get(path).unwrap_or_else(|| panic!("no {path}"));
                 let svg = String::from_utf8_lossy(&svg.data).to_string();

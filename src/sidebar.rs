@@ -10,6 +10,8 @@
 //! API for other modules: [`toggle_pin`], [`is_pinned`], [`act_toggle_pin`], [`add_tag`], [`remove_tag`],
 //! [`tags_for`], [`tag_color`], [`TAG_NAMES`].
 
+mod classic;
+
 use std::{
     collections::HashMap,
     ffi::CString,
@@ -57,6 +59,8 @@ struct Place {
     icon: Icon,
     /// Right-aligned meta: item count (downloads, trash).
     meta: Option<SharedString>,
+    /// The folder is the root of a repository.
+    is_repository: bool,
 }
 
 #[derive(Clone)]
@@ -72,6 +76,8 @@ struct Mount {
     /// Listed under "drives" (a real block device, deduplicated).
     shown: bool,
     removable: bool,
+    /// The drive of the system, and it has no label.
+    unnamed_root: bool,
 }
 
 struct Tag {
@@ -92,6 +98,8 @@ pub struct SidebarState {
     places_generation: u64,
     devices_generation: u64,
     last_device_refresh: Instant,
+    /// Classic design: the item of the rail under the pointer.
+    rail: classic::RailHover,
 }
 
 impl SidebarState {
@@ -106,6 +114,7 @@ impl SidebarState {
             places_generation: 1,
             devices_generation: 1,
             last_device_refresh: Instant::now(),
+            rail: Default::default(),
         }
     }
 }
@@ -122,6 +131,14 @@ pub fn on_directory_loaded(app: &mut FmApp, cx: &mut Context<FmApp>) {
         sb.devices_generation
     });
     spawn_refresh(devices, sb.places_generation, false, cx);
+}
+
+/// Classic design: `64G free` on the drive that holds the current folder.
+pub fn free_space_label(app: &FmApp) -> Option<String> {
+    let cwd = app.cwd();
+    let mounts = app.sidebar.mounts.iter().filter(|m| cwd.starts_with(&m.mount));
+    let mount = mounts.max_by_key(|m| m.mount.as_os_str().len())?;
+    Some(format!("{} free", fs_model::format_size(mount.free)))
 }
 
 pub fn is_pinned(app: &FmApp, path: &Path) -> bool {
@@ -384,6 +401,7 @@ fn scan_places() -> Vec<Place> {
     let home = fs_model::home_dir();
     let xdg = xdg_user_dirs(&home);
     let mut places = Vec::new();
+    let is_repository = |path: &Path| path.join(".git").exists();
     // Dotfiles are not counted: the folder does not show them either.
     let count = |path: &Path| {
         let shown = |e: &fs::DirEntry| !e.file_name().as_bytes().starts_with(b".");
@@ -392,7 +410,7 @@ fn scan_places() -> Vec<Place> {
     let meta = |count: usize| (count > 0).then(|| SharedString::from(count.to_string()));
 
     if home.is_dir() {
-        places.push(Place { meta: None, path: home.clone(), name: "Home".into(), icon: Icon::Folder });
+        places.push(Place { meta: None, is_repository: is_repository(&home), path: home.clone(), name: "Home".into(), icon: Icon::Folder });
     }
     let user_dirs = [
         ("DESKTOP", "Desktop", Icon::Folder),
@@ -410,7 +428,7 @@ fn scan_places() -> Vec<Place> {
         }
         let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| fallback.to_string());
         let meta = if key == "DOWNLOAD" { meta(count(&path)) } else { None };
-        places.push(Place { meta, path, name: name.into(), icon });
+        places.push(Place { meta, is_repository: is_repository(&path), path, name: name.into(), icon });
     }
     let trash = fs_model::trash_dir();
     let trashed = fs::read_dir(&trash).map(|rd| rd.count()).unwrap_or(0);
@@ -419,8 +437,9 @@ fn scan_places() -> Vec<Place> {
         name: "Trash".into(),
         icon: Icon::Trash,
         meta: meta(trashed),
+        is_repository: false,
     });
-    places.push(Place { path: PathBuf::from("/"), name: "/".into(), icon: Icon::Folder, meta: None });
+    places.push(Place { path: PathBuf::from("/"), name: "/".into(), icon: Icon::Folder, meta: None, is_repository: false });
     places
 }
 
@@ -531,6 +550,7 @@ fn scan_mounts() -> Vec<Mount> {
             && !HIDDEN_FS.contains(&fstype)
             && !HIDDEN_MOUNT_PREFIXES.iter().any(|p| mount.starts_with(p));
         let canonical = if real { fs::canonicalize(&device).unwrap_or_else(|_| PathBuf::from(&device)) } else { PathBuf::new() };
+        let unnamed_root = real && mount == Path::new("/") && !labels.contains_key(&canonical);
         let name = if !real {
             SharedString::default()
         } else if let Some(label) = labels.get(&canonical) {
@@ -542,7 +562,7 @@ fn scan_mounts() -> Vec<Mount> {
         };
         let removable = real && is_removable(&canonical, &mount);
         let ix = mounts.len();
-        mounts.push(Mount { device, mount, name, total, used, free, shown: real, removable });
+        mounts.push(Mount { device, mount, name, total, used, free, shown: real, removable, unnamed_root });
         entries.push(entry);
         if real {
             // One row per device (bind mounts, btrfs subvolumes): see `represents_better`.
@@ -854,7 +874,10 @@ fn here<'a>(
         .or_else(|| drives.find(|(_, path)| *path == cwd).map(|(ix, _)| Here::Drive(ix)))
 }
 
-pub fn render(app: &mut FmApp, width: f32, cx: &mut Context<FmApp>) -> AnyElement {
+pub fn render(app: &mut FmApp, width: f32, window: &Window, cx: &mut Context<FmApp>) -> AnyElement {
+    if crate::theme::is_classic() {
+        return classic::render(app, window, cx);
+    }
     let t = theme(cx).clone();
     let cwd = app.cwd().to_path_buf();
     // A context menu open over the sidebar hides the pinned items' path tooltips, and so does a

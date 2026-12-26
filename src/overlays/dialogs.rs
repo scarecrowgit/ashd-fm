@@ -1,6 +1,8 @@
 //! Modal dialogs: the transfer conflict dialog (SPEC §7), the permanent-delete confirmation
 //! and the properties sheet.
 
+pub(super) mod classic;
+
 use std::{
     fs,
     os::unix::fs::MetadataExt,
@@ -406,6 +408,8 @@ pub(super) struct Properties {
     path: PathBuf,
     name: SharedString,
     rows: Vec<(&'static str, SharedString)>,
+    /// The same facts as the classic design tells them.
+    classic_rows: Vec<(&'static str, SharedString)>,
 }
 
 /// `uid` → user name from a passwd / group style file.
@@ -489,20 +493,22 @@ pub(super) fn open_properties(app: &mut FmApp, path: PathBuf, window: &mut Windo
         ("Owner", wait()),
         ("Access", wait()),
     ];
-    app.overlays.properties = Some(Properties { name: ops::name_of(&path).into(), path: path.clone(), rows });
+    let classic_rows = classic::known_properties(&path, known);
+    app.overlays.properties = Some(Properties { name: ops::name_of(&path).into(), path: path.clone(), rows, classic_rows });
     app.overlays.next_seq();
     refocus(app, window);
     cx.notify();
 
     let task = cx.background_spawn({
         let path = path.clone();
-        async move { read_properties(&path, kind) }
+        async move { (read_properties(&path, kind), classic::read_properties(&path)) }
     });
     cx.spawn(async move |this, cx| {
-        let rows = task.await;
+        let (rows, classic_rows) = task.await;
         this.update(cx, |app, cx| {
             if let Some(properties) = app.overlays.properties.as_mut().filter(|p| p.path == path) {
                 properties.rows = rows;
+                properties.classic_rows = classic_rows;
                 cx.notify();
             }
         })

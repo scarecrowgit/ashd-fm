@@ -3,6 +3,8 @@
 //! found (see `FmApp::hold_folder` and the functions next to it), so everything that works on
 //! a row works on a result.
 
+pub(super) mod classic;
+
 use std::{
     collections::VecDeque,
     fs,
@@ -14,7 +16,9 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-use gpui::{AnyElement, Context, Entity, Focusable, FontWeight, Window, div, prelude::*, px};
+use gpui::{
+    AnyElement, Context, Entity, Focusable, FontWeight, UniformListScrollHandle, Window, div, prelude::*, px,
+};
 
 use super::path;
 use crate::{
@@ -25,8 +29,19 @@ use crate::{
     ui,
 };
 
-pub(super) const FILTER_PLACEHOLDER: &str = "Which file?";
+const FILTER_PLACEHOLDER: &str = "Which file?";
 const SEARCH_PLACEHOLDER: &str = "What are you looking for?";
+
+/// What the empty field says in the design in use.
+pub(super) fn placeholder(searching: bool) -> &'static str {
+    match (theme::is_classic(), searching) {
+        (false, false) => FILTER_PLACEHOLDER,
+        (false, true) => SEARCH_PLACEHOLDER,
+        (true, false) => classic::FILTER_PLACEHOLDER,
+        (true, true) => classic::SEARCH_PLACEHOLDER,
+    }
+}
+
 /// Names looked at before a search gives up.
 const MAX_VISITED: usize = 200_000;
 const MAX_RESULTS: usize = 500;
@@ -60,6 +75,7 @@ pub struct SearchView {
 pub struct HeldFolder {
     pub entries: Vec<Entry>,
     pub cursor: Option<PathBuf>,
+    pub scroll: UniformListScrollHandle,
 }
 
 struct Found {
@@ -122,12 +138,12 @@ pub(super) fn close_field(app: &mut FmApp, cx: &mut Context<FmApp>) {
 /// Make the field show what the active tab is filtered by or searched for.
 pub(super) fn sync_from_tab(app: &mut FmApp, cx: &mut Context<FmApp>) {
     let tab = app.tab();
-    let (text, placeholder) = match &tab.search {
-        Some(search) => (search.query.clone(), SEARCH_PLACEHOLDER),
-        None => (tab.filter.clone(), FILTER_PLACEHOLDER),
+    let (text, searching) = match &tab.search {
+        Some(search) => (search.query.clone(), true),
+        None => (tab.filter.clone(), false),
     };
     app.toolbar.filter.input.update(cx, |input, cx| {
-        input.set_placeholder(placeholder, cx);
+        input.set_placeholder(placeholder(searching), cx);
         if input.text().trim() != text.trim() || text.is_empty() {
             input.set_text(text, cx);
         }
@@ -141,7 +157,7 @@ pub(super) fn enter_search(app: &mut FmApp, window: &mut Window, cx: &mut Contex
         let query = std::mem::take(&mut tab.filter);
         tab.search = Some(SearchView::new());
         app.toolbar.filter.input.update(cx, |input, cx| {
-            input.set_placeholder(SEARCH_PLACEHOLDER, cx);
+            input.set_placeholder(placeholder(true), cx);
             input.set_text(query, cx);
         });
         start(app, false, cx);

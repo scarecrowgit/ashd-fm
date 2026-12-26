@@ -1,6 +1,8 @@
 //! Context menus (SPEC §7): file / empty space / multi-select, with the "Open with" and
 //! "Add tag" submenus, keyboard navigation and the commands behind the items.
 
+pub(super) mod classic;
+
 use std::{
     collections::HashSet,
     ffi::OsString,
@@ -170,6 +172,7 @@ pub(super) struct Menu {
     is_dir: bool,
     /// Folder the menu was opened in.
     dir: PathBuf,
+    target: MenuTarget,
     position: Point<Pixels>,
     rows: Vec<Row>,
     highlight: Option<usize>,
@@ -359,6 +362,9 @@ fn selection_rows(paths: &[PathBuf], caps: &Caps) -> Vec<Row> {
 }
 
 fn sub_rows(menu: &Menu, kind: SubKind) -> Vec<Row> {
+    if theme::is_classic() {
+        return classic::sub_rows(menu, kind);
+    }
     match kind {
         SubKind::Tags => TAGS
             .iter()
@@ -416,6 +422,45 @@ fn step(rows: &[Row], from: Option<usize>, delta: isize) -> Option<usize> {
     None
 }
 
+/// The rows of the menu for `target`, in the design in use.
+fn main_rows(app: &FmApp, target: &MenuTarget, paths: &[PathBuf], is_dir: bool) -> Vec<Row> {
+    let caps = &app.overlays.caps;
+    let is_classic = theme::is_classic();
+    match target {
+        MenuTarget::Entry(path) if is_classic => {
+            classic::file_rows(path, is_dir, crate::sidebar::is_pinned(app, path), caps)
+        }
+        MenuTarget::Entry(path) => file_rows(
+            path,
+            is_dir,
+            crate::sidebar::is_pinned(app, path),
+            app.picker.is_some(),
+            &opener::label(app, path),
+            app.real_cwd(),
+            caps,
+        ),
+        MenuTarget::Pinned(_) if is_classic => classic::pinned_rows(app),
+        MenuTarget::Pinned(_) => pinned_rows(app),
+        MenuTarget::Empty if is_classic => classic::empty_rows(app),
+        MenuTarget::Empty => empty_rows(app),
+        MenuTarget::Selection if is_classic => classic::selection_rows(paths, caps),
+        MenuTarget::Selection => selection_rows(paths, caps),
+    }
+}
+
+/// The design has changed under an open menu: give it the rows it has there.
+pub(super) fn rebuild(app: &mut FmApp) {
+    let Some(menu) = app.overlays.menu.as_ref() else { return };
+    let rows = main_rows(app, &menu.target, &menu.paths, menu.is_dir);
+    if let Some(menu) = app.overlays.menu.as_mut() {
+        menu.rows = rows;
+        // They stand in another order.
+        menu.highlight = None;
+        menu.sub = None;
+        menu.hover_token += 1;
+    }
+}
+
 // ── opening ──────────────────────────────────────────────────────────────────
 
 pub(super) fn open(
@@ -427,31 +472,16 @@ pub(super) fn open(
 ) {
     let seq = app.overlays.next_seq();
     let dir = app.cwd().to_path_buf();
-    let caps = app.overlays.caps.clone();
-    let (paths, is_dir, rows) = match target {
+    let (paths, is_dir) = match &target {
         MenuTarget::Entry(path) => {
-            let known = app.tab().entries.iter().find(|e| e.path == path).map(|e| e.is_dir);
-            let is_dir = known.unwrap_or_else(|| path.is_dir());
-            let pinned = crate::sidebar::is_pinned(app, &path);
-            let rows = file_rows(
-                &path,
-                is_dir,
-                pinned,
-                app.picker.is_some(),
-                &opener::label(app, &path),
-                app.real_cwd(),
-                &caps,
-            );
-            (vec![path], is_dir, rows)
+            let known = app.tab().entries.iter().find(|e| e.path == *path).map(|e| e.is_dir);
+            (vec![path.clone()], known.unwrap_or_else(|| path.is_dir()))
         }
-        MenuTarget::Pinned(path) => (vec![path], true, pinned_rows(app)),
-        MenuTarget::Empty => (Vec::new(), false, empty_rows(app)),
-        MenuTarget::Selection => {
-            let paths = app.tab().targets();
-            let rows = selection_rows(&paths, &caps);
-            (paths, false, rows)
-        }
+        MenuTarget::Pinned(path) => (vec![path.clone()], true),
+        MenuTarget::Empty => (Vec::new(), false),
+        MenuTarget::Selection => (app.tab().targets(), false),
     };
+    let rows = main_rows(app, &target, &paths, is_dir);
     // Look the "Open with" candidates up while the menu is already on screen.
     let has_open_with = rows.iter().any(|r| matches!(r, Row::Item(Item { cmd: Cmd::Sub(SubKind::OpenWith), disabled: false, .. })));
     let lookup = paths.first().filter(|_| has_open_with).cloned();
@@ -469,6 +499,7 @@ pub(super) fn open(
         paths,
         is_dir,
         dir,
+        target,
         position,
         rows,
         highlight: None,
@@ -488,7 +519,8 @@ pub(super) fn open(
                 opener::found_default(app, &path, apps.iter().find(|a| a.is_default).cloned(), cx);
                 let (open, picking) = (opener::label(app, &path), app.picker.is_some());
                 if let Some(menu) = app.overlays.menu.as_mut().filter(|m| m.seq == seq) {
-                    if let Some(Row::Item(first)) = menu.rows.first_mut() {
+                    // The classic menu does not name the program.
+                    if let Some(Row::Item(first)) = menu.rows.first_mut().filter(|_| !theme::is_classic()) {
                         *first = open_item(&path, false, picking, &open);
                     }
                     menu.apps = Some(apps);

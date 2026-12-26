@@ -9,6 +9,7 @@
 //! carries the `TextInput` identifier on purpose: the list's single-letter bindings are scoped
 //! to `Fm && !TextInput` (actions.rs), so they are inert while a menu or dialog has focus.
 
+mod classic;
 mod dialogs;
 mod menu;
 pub mod opener;
@@ -242,6 +243,11 @@ pub fn open_context_menu(
     menu::open(app, target, position, window, cx);
 }
 
+/// The theme has changed, and the design with it: an open menu gets the rows of the new one.
+pub fn on_design_changed(app: &mut FmApp) {
+    menu::rebuild(app);
+}
+
 /// Whether a context menu is open. Hover tooltips underneath it are suppressed while true.
 pub fn menu_open(app: &FmApp) -> bool {
     app.overlays.menu.is_some()
@@ -311,6 +317,16 @@ pub fn render(app: &mut FmApp, window: &mut Window, cx: &mut Context<FmApp>) -> 
     }
 
     let mut layers = Vec::new();
+    if theme::is_classic() {
+        layers.extend(classic::render_toast(app, cx));
+        layers.extend(classic::render_jobs(app, cx));
+        layers.extend(dialogs::classic::render_conflict(app, cx));
+        layers.extend(dialogs::classic::render_confirm(app, cx));
+        layers.extend(dialogs::classic::render_properties(app, cx));
+        layers.extend(classic::render_key_hints(app, cx));
+        layers.extend(menu::classic::render(app, window, cx));
+        return layers;
+    }
     layers.extend(render_jobs(app, window, cx));
     layers.extend(render_toast(app, window, cx));
     layers.extend(dialogs::render_conflict(app, window, cx));

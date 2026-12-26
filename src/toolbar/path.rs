@@ -1,10 +1,14 @@
 //! Where you are, as a title under the folder above it, and the field that takes its place
 //! while a path is typed, with completions.
 
+pub(super) mod classic;
+
 use std::{
+    cell::Cell,
     collections::HashMap,
     fs,
     path::{Component, Path, PathBuf},
+    rc::Rc,
     sync::Arc,
     time::Duration,
 };
@@ -59,6 +63,8 @@ pub(super) struct PathBarState {
     generation: u64,
     /// Animation key: bumped whenever the dropdown (re)appears.
     epoch: usize,
+    /// Classic design: width of the bar in the frame before, for crumbs that do not fit.
+    width: Rc<Cell<gpui::Pixels>>,
 }
 
 impl PathBarState {
@@ -75,6 +81,7 @@ impl PathBarState {
             listing: None,
             generation: 0,
             epoch: 0,
+            width: Rc::default(),
         }
     }
 

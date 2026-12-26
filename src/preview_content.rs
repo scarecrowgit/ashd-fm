@@ -35,6 +35,10 @@ pub enum Syn {
     String,
     Number,
     Comment,
+    /// A Markdown heading, markup and all.
+    Heading,
+    /// A word that means something in this language without being one of its keywords.
+    Name,
 }
 
 #[derive(Clone, Debug)]
@@ -106,7 +110,15 @@ pub enum PreviewBody {
     /// `source_lines` is the highlighted raw text (preview pane); `blocks` the rendered form (Quick Look).
     Markdown { blocks: Vec<MdBlock>, source_lines: Vec<Line> },
     /// `width` and `height` are 0 when the file does not say (SVG, damaged files).
-    Image { path: PathBuf, width: u32, height: u32, format: SharedString },
+    /// `colour` and `created` are what only the classic design tells.
+    Image {
+        path: PathBuf,
+        width: u32,
+        height: u32,
+        format: SharedString,
+        colour: Option<&'static str>,
+        created: Option<SystemTime>,
+    },
     /// `summary` like `312 files, 604M unpacked. Packed to 30%.` `partial`: the archive was too
     /// long to read to the end, so `unpacked` and `files` are lower bounds.
     Archive { summary: SharedString, packed: u64, unpacked: u64, files: usize, partial: bool, entries: Vec<ArchiveEntry> },
@@ -551,6 +563,8 @@ enum Kind {
 struct Lang {
     kind: Kind,
     keywords: &'static [&'static str],
+    /// Words that stand out like keywords, see [`Syn::Name`].
+    names: &'static [&'static str],
     line_comments: &'static [&'static str],
     block_comment: Option<(&'static str, &'static str)>,
     /// (delimiter, backslash escapes, may span lines)
@@ -568,6 +582,7 @@ struct Lang {
 const BASE: Lang = Lang {
     kind: Kind::Code,
     keywords: &[],
+    names: &[],
     line_comments: &[],
     block_comment: None,
     quotes: Q_STD,
@@ -699,9 +714,9 @@ static SHELL: Lang = Lang {
 static NIX: Lang = Lang {
     keywords: &[
         "assert", "else", "false", "if", "import", "in", "inherit", "let", "null", "or", "rec", "then", "true", "with",
-        // The parts of a flake.
-        "description", "follows", "inputs", "modules", "outputs", "system", "url",
     ],
+    // The parts of a flake.
+    names: &["description", "follows", "inputs", "modules", "outputs", "system", "url"],
     line_comments: &["#"],
     block_comment: C_BLOCK,
     quotes: Q_DOUBLE_ML,
@@ -1154,7 +1169,12 @@ fn tokenize_line(lang: &Lang, line: &str, st: &mut TokState) -> Line {
                 lang.keywords.contains(&word)
             };
             let css_property = lang.kind == Kind::Css && !css_selector_line && rest[len..].starts_with(':');
-            out.push(if is_keyword || css_property { Syn::Keyword } else { Syn::Plain }, word);
+            let syn = match is_keyword || css_property {
+                true => Syn::Keyword,
+                false if lang.names.contains(&word) => Syn::Name,
+                false => Syn::Plain,
+            };
+            out.push(syn, word);
             i += len;
             continue;
         }
@@ -1323,7 +1343,7 @@ fn markdown_source_line(line: &str, st: &mut TokState, out: &mut Out) {
     }
     let hashes = trimmed.chars().take_while(|c| *c == '#').count();
     if (1..=6).contains(&hashes) && trimmed[hashes..].chars().next().is_none_or(|c| c == ' ') {
-        out.push(Syn::Comment, line);
+        out.push(Syn::Heading, line);
         return;
     }
     if trimmed.starts_with('>') || trimmed.starts_with("<!--") {
@@ -1517,7 +1537,17 @@ fn load_image(entry: &Entry) -> PreviewBody {
         _ if ext == "jpg" => "JPEG".into(),
         _ => ext.to_uppercase(),
     };
-    PreviewBody::Image { path: entry.path.clone(), width, height, format: format.into() }
+    // PNG: the colour type is byte 25 of the header.
+    let colour = match head.get(25).filter(|_| head.starts_with(b"\x89PNG")) {
+        Some(0) => Some("Gray"),
+        Some(2) => Some("RGB"),
+        Some(3) => Some("Indexed"),
+        Some(4) => Some("Gray · Alpha"),
+        Some(6) => Some("RGBA"),
+        _ => None,
+    };
+    let created = fs::metadata(&entry.path).ok().and_then(|md| md.created().ok());
+    PreviewBody::Image { path: entry.path.clone(), width, height, format: format.into(), colour, created }
 }
 
 // ─────────────────────────────────────────── media / pdf ───────────────────────────────────────
@@ -1640,6 +1670,11 @@ impl ArchiveFormat {
             ArchiveFormat::TarBz2 => "bzip2",
         }
     }
+}
+
+/// What the archive `path` is packed with (`zstd`), by its name.
+pub fn archive_label(path: &Path) -> Option<&'static str> {
+    ArchiveFormat::detect(&path.file_name()?.to_string_lossy()).map(|(format, _)| format.label())
 }
 
 /// Can `extract_archive` unpack this file (by name)?
@@ -2049,7 +2084,7 @@ mod tests {
     fn markdown_source_and_blocks() {
         let src = "# dots\n\nniri + *ags* rice, see [the docs](https://example.org) and `code`.\n\n## install\n```sh\n./install.sh --theme ash # go\n```\n\n- rail\n- status\n  1. nested one\n  2. nested two\n\n> quoted\n> text\n\n---\n\n- [x] done\n";
         let lines = highlight("md", src);
-        assert_eq!(flat(&lines)[0], vec![(Syn::Comment, "# dots".to_string())]);
+        assert_eq!(flat(&lines)[0], vec![(Syn::Heading, "# dots".to_string())]);
         assert_eq!(syn_of(&lines[2], "niri"), Syn::String);
         assert_eq!(syn_of(&lines[2], "`code`"), Syn::Plain);
         assert_eq!(syn_of(&lines[5], "```sh"), Syn::Comment);
@@ -2103,7 +2138,14 @@ mod tests {
         one.modified = Some(SystemTime::now());
         assert!(sentence(&one, None).starts_with("Folder, 1 item, changed "));
 
-        let image = PreviewBody::Image { path: "/x".into(), width: 1280, height: 720, format: "PNG".into() };
+        let image = PreviewBody::Image {
+            path: "/x".into(),
+            width: 1280,
+            height: 720,
+            format: "PNG".into(),
+            colour: None,
+            created: None,
+        };
         assert_eq!(sentence(&entry("p.png", false), Some(&image)), "PNG, 1280×720, 2.1K");
         let archive = |partial| PreviewBody::Archive {
             summary: "".into(),

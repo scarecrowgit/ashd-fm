@@ -13,6 +13,8 @@
 //! While a newer entry loads the previous one stays on screen for a moment, so moving the
 //! cursor quickly never flickers; after that the pane shows what the list already knows.
 
+pub mod classic;
+
 use std::{
     hash::{Hash, Hasher},
     path::{Path, PathBuf},
@@ -209,6 +211,9 @@ pub fn extract_here(app: &mut FmApp, archive: PathBuf, cx: &mut Context<FmApp>) 
 // ── render ───────────────────────────────────────────────────────────────────
 
 pub fn render(app: &mut FmApp, pane_width: f32, window: &Window, cx: &mut Context<FmApp>) -> AnyElement {
+    if theme::is_classic() {
+        return classic::render(app, cx);
+    }
     let t = theme(cx).clone();
     let pane = div()
         .id("preview-pane")
@@ -503,12 +508,12 @@ pub fn styled_line(line: &Line, t: &Theme) -> StyledText {
         text.push_str(&span.text);
         let style = match span.syn {
             Syn::Plain => continue,
-            Syn::Keyword => {
+            Syn::Keyword | Syn::Name => {
                 HighlightStyle { color: Some(t.syn_keyword), font_weight: Some(FontWeight::MEDIUM), ..Default::default() }
             }
             Syn::String => HighlightStyle::color(t.syn_string),
             Syn::Number => HighlightStyle::color(t.syn_number),
-            Syn::Comment => {
+            Syn::Comment | Syn::Heading => {
                 HighlightStyle { color: Some(t.syn_comment), font_style: Some(FontStyle::Italic), ..Default::default() }
             }
         };

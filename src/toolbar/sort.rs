@@ -1,6 +1,8 @@
 //! Sort / hidden menu behind the sliders button. Choosing the active key again turns the order
 //! over.
 
+pub(super) mod classic;
+
 use std::time::Duration;
 
 use gpui::{
@@ -26,8 +28,15 @@ const MENU_RISE: f32 = 8.;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Item {
     Key(SortKey),
+    /// Only in the classic menu; in the other one the active key turns the order over.
+    Ascending(bool),
     FoldersFirst,
     ShowHidden,
+}
+
+/// Rows of the menu in the design in use; `None` is a separator.
+fn rows() -> Vec<Option<Item>> {
+    if theme::is_classic() { classic::ROWS.to_vec() } else { ROWS.map(Some).to_vec() }
 }
 
 /// Menu rows in order.
@@ -47,6 +56,8 @@ impl Item {
             Item::Key(SortKey::Size) => "Size",
             Item::Key(SortKey::Modified) => "Changed",
             Item::Key(SortKey::Type) => "Kind",
+            Item::Ascending(true) => "Ascending",
+            Item::Ascending(false) => "Descending",
             Item::FoldersFirst => "Folders first",
             Item::ShowHidden => "Show hidden files",
         }
@@ -60,13 +71,14 @@ impl Item {
             Item::Key(SortKey::Modified) => Some("m"),
             Item::Key(SortKey::Type) => Some("t"),
             Item::ShowHidden => Some("."),
-            Item::FoldersFirst => None,
+            Item::FoldersFirst | Item::Ascending(_) => None,
         }
     }
 
     fn is_on(self, app: &FmApp) -> bool {
         match self {
             Item::Key(key) => app.sort.key == key,
+            Item::Ascending(ascending) => app.sort.ascending == ascending,
             Item::FoldersFirst => app.sort.folders_first,
             Item::ShowHidden => app.show_hidden,
         }
@@ -76,6 +88,7 @@ impl Item {
         let sort = app.sort;
         match self {
             Item::Key(key) => app.sort_by(key, cx),
+            Item::Ascending(ascending) => app.set_sort(SortSpec { ascending, ..sort }, cx),
             Item::FoldersFirst => app.set_sort(SortSpec { folders_first: !sort.folders_first, ..sort }, cx),
             Item::ShowHidden => app.set_show_hidden(!app.show_hidden, cx),
         }
@@ -86,15 +99,18 @@ pub(super) struct SortMenuState {
     pub(super) open: bool,
     /// Holds the keyboard while the menu is open.
     pub(super) focus: FocusHandle,
-    /// Index into `ROWS`.
-    highlight: Option<usize>,
+    /// Index into [`rows`].
+    pub(super) highlight: Option<usize>,
     /// Animation key: bumped on every open.
     epoch: usize,
+    /// Classic design: the press that just closed the menu; its button must not open it again.
+    /// Cleared by the next render.
+    pub(super) dismissed_by_mouse: bool,
 }
 
 impl SortMenuState {
     pub(super) fn new(focus: FocusHandle) -> Self {
-        SortMenuState { open: false, focus, highlight: None, epoch: 0 }
+        SortMenuState { open: false, focus, highlight: None, epoch: 0, dismissed_by_mouse: false }
     }
 }
 
@@ -109,7 +125,7 @@ pub(super) fn toggle(app: &mut FmApp, by_key: bool, window: &mut Window, cx: &mu
         let key = app.sort.key;
         let st = &mut app.toolbar.sort;
         st.open = true;
-        st.highlight = ROWS.iter().position(|row| by_key && *row == Item::Key(key));
+        st.highlight = rows().iter().position(|row| by_key && *row == Some(Item::Key(key)));
         st.epoch += 1;
         st.focus.focus(window);
         cx.notify();
@@ -126,18 +142,27 @@ pub(super) fn close(app: &mut FmApp, cx: &mut Context<FmApp>) {
 
 fn move_highlight(app: &mut FmApp, delta: isize, cx: &mut Context<FmApp>) {
     let st = &mut app.toolbar.sort;
-    let n = ROWS.len() as isize;
-    st.highlight = Some(match st.highlight {
-        Some(ix) => (ix as isize + delta).rem_euclid(n) as usize,
-        None if delta > 0 => 0,
-        None => ROWS.len() - 1,
-    });
+    let rows = rows();
+    let n = rows.len() as isize;
+    let mut ix = match st.highlight {
+        Some(ix) => ix as isize,
+        None if delta > 0 => -1,
+        None => n,
+    };
+    // Over the separators, and around.
+    loop {
+        ix = (ix + delta).rem_euclid(n);
+        if rows[ix as usize].is_some() {
+            break;
+        }
+    }
+    st.highlight = Some(ix as usize);
     cx.notify();
 }
 
 fn activate_highlighted(app: &mut FmApp, cx: &mut Context<FmApp>) {
-    if let Some(ix) = app.toolbar.sort.highlight {
-        ROWS[ix].activate(app, cx);
+    if let Some(item) = app.toolbar.sort.highlight.and_then(|ix| rows()[ix]) {
+        item.activate(app, cx);
     }
 }
 
@@ -162,7 +187,7 @@ fn on_key_down(app: &mut FmApp, event: &KeyDownEvent, window: &mut Window, cx: &
         "space" => activate_highlighted(app, cx),
         _ => {
             // A row's own letter picks it and closes the menu, so `s m` reads as one chord.
-            let Some(item) = ROWS.iter().copied().find(|item| item.shortcut() == Some(key)) else {
+            let Some(item) = rows().into_iter().flatten().find(|item| item.shortcut() == Some(key)) else {
                 return;
             };
             item.activate(app, cx);

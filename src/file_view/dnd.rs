@@ -15,7 +15,7 @@ use std::{
 };
 
 use gpui::{
-    Animation, AnimationExt, AnyElement, App, Context, Div, DragMoveEvent, ExternalDragIcon, Hsla, Modifiers,
+    Animation, AnimationExt, AnyElement, App, Context, Div, DragMoveEvent, ExternalDragIcon, FontWeight, Hsla, Modifiers,
     MouseMoveEvent, Pixels, Point, Rgba, SharedString, Stateful, Window, div, prelude::*, px,
 };
 use resvg::{tiny_skia, usvg};
@@ -23,8 +23,9 @@ use resvg::{tiny_skia, usvg};
 use crate::{
     app::FmApp,
     assets::Assets,
+    classic::shadow_overlay,
     fs_model,
-    icons::Icon,
+    icons::{Icon, icon},
     ops::{self, TransferKind},
     sidebar,
     theme::{Theme, theme},
@@ -292,6 +293,7 @@ fn describe(paths: &[PathBuf], noun: &str) -> String {
 /// dragged where a release does nothing.
 pub struct DragGhost {
     label: SharedString,
+    icon: Icon,
     lit: SharedLit,
     /// Pointer position inside the dragged row; the chip is drawn next to the pointer.
     offset: Point<Pixels>,
@@ -300,7 +302,54 @@ pub struct DragGhost {
 impl DragGhost {
     pub fn new(payload: &DragPayload, lit: SharedLit, offset: Point<Pixels>) -> Self {
         let noun = if payload.folders.is_empty() { "file" } else { "item" };
-        DragGhost { label: describe(&payload.paths, noun).into(), lit, offset }
+        DragGhost { label: describe(&payload.paths, noun).into(), icon: payload.icon, lit, offset }
+    }
+}
+
+impl DragGhost {
+    /// Classic design: what is dragged, a badge that says what a release does, and the keys. Where
+    /// one may not put anything the label says so instead.
+    fn classic(&self, kind: TransferKind, cx: &App) -> gpui::Div {
+        let t = theme(cx);
+        let lit = self.lit.borrow();
+        let (label, badge): (SharedString, Option<&str>) = match lit.as_ref() {
+            Some(lit) if !lit.allowed => (words(lit, kind).1.into(), None),
+            Some(Lit { target: Target { action: DropAction::Pin, .. }, .. }) => (self.label.clone(), Some("PIN")),
+            Some(Lit { target: Target { action: DropAction::Tag(_), .. }, .. }) => (self.label.clone(), Some("TAG")),
+            _ => (self.label.clone(), Some(match kind {
+                TransferKind::Copy => "COPY",
+                TransferKind::Link => "LINK",
+                TransferKind::Move => "MOVE",
+            })),
+        };
+        div().pl(self.offset.x + px(14.)).pt(self.offset.y + px(8.)).child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .py(px(6.))
+                .px(px(10.))
+                .bg(t.surface)
+                .border_1()
+                .border_color(t.line)
+                .shadow(shadow_overlay())
+                .font_family(t.font_mono.clone())
+                .child(icon(self.icon, 14.).text_color(t.fg))
+                .child(div().max_w(px(240.)).truncate().text_size(px(11.5)).text_color(t.fg).child(label))
+                .children(badge.map(|badge| {
+                    div()
+                        .h(px(18.))
+                        .px(px(6.))
+                        .flex()
+                        .items_center()
+                        .bg(t.accent)
+                        .text_color(t.on_accent)
+                        .text_size(px(10.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(badge)
+                }))
+                .child(div().text_size(px(9.5)).text_color(t.fg_muted).child("CTRL COPY · ALT LINK")),
+        )
     }
 }
 
@@ -308,6 +357,9 @@ impl Render for DragGhost {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = theme(cx);
         let kind = kind_for(window.modifiers());
+        if crate::theme::is_classic() {
+            return self.classic(kind, cx);
+        }
         let lit = self.lit.borrow();
         let words = lit.as_ref().map(|lit| words(lit, kind));
         let moves = kind == TransferKind::Move
@@ -598,6 +650,9 @@ fn to_drag_icon(pixmap: tiny_skia::Pixmap, scale: u32) -> ExternalDragIcon {
 /// Lit rim of a drop target, `radius` its corners. If a drag held there opens the folder, a faint
 /// light swells in just before.
 pub fn outline(t: &Theme, spot: Spot, generation: usize, radius: Pixels) -> AnyElement {
+    if crate::theme::is_classic() {
+        return classic_outline(t, spot, generation, 0., 0.);
+    }
     let light = t.fg_strong;
     let rim = div()
         .absolute()
@@ -615,6 +670,33 @@ pub fn outline(t: &Theme, spot: Spot, generation: usize, radius: Pixels) -> AnyE
         move |el, delta| {
             let swell = ((delta - 0.5) / 0.4).clamp(0., 1.);
             el.bg(alpha(light, 0.1 * swell * swell * (3. - 2. * swell)))
+        },
+    )
+    .into_any_element()
+}
+
+/// Classic design: a dashed accent line, `inset` px outside of the element (`left_inset` at its
+/// left, where rows have a border).
+pub fn classic_outline(t: &Theme, spot: Spot, generation: usize, left_inset: f32, inset: f32) -> AnyElement {
+    let accent = t.accent;
+    let rim = div()
+        .absolute()
+        .left(px(-left_inset))
+        .top(px(-inset))
+        .right(px(-inset))
+        .bottom(px(-inset))
+        .border_1()
+        .border_dashed()
+        .border_color(accent);
+    if !spot.springs_open() {
+        return rim.into_any_element();
+    }
+    rim.with_animation(
+        ("spring-open", generation),
+        Animation::new(Duration::from_millis(SPRING_OPEN_MS)),
+        move |el, delta| {
+            let swell = ((delta - 0.5) / 0.4).clamp(0., 1.);
+            el.bg(alpha(accent, 0.18 * swell * swell * (3. - 2. * swell)))
         },
     )
     .into_any_element()

@@ -7,6 +7,7 @@
 //! - `rename.rs` — inline rename
 //! - `dnd.rs`    — drag payload, ghost chip, drop targets, spring-open
 
+mod classic;
 pub mod dnd;
 mod marquee;
 mod rename;
@@ -226,7 +227,11 @@ fn parent_label(entry: &Entry) -> String {
 }
 
 fn entry_icon(entry: &Entry) -> Icon {
-    if entry.is_symlink { Icon::Link } else { entry.file_type.icon() }
+    match entry.is_symlink {
+        true => Icon::Link,
+        false if theme::is_classic() => crate::classic::type_icon(entry.file_type),
+        false => entry.file_type.icon(),
+    }
 }
 
 // ── mouse ─────────────────────────────────────────────────────────────────────
@@ -296,7 +301,7 @@ fn on_entry_context(app: &mut FmApp, row: usize, path: &PathBuf, position: Point
 }
 
 /// Click, context menu and (for folders) drop target — shared by rows and tiles.
-fn wire(el: Stateful<Div>, row: usize, entry: &Entry, cx: &mut Context<FmApp>) -> Stateful<Div> {
+pub fn wire(el: Stateful<Div>, row: usize, entry: &Entry, cx: &mut Context<FmApp>) -> Stateful<Div> {
     let path = entry.path.clone();
     let el = el
         .on_click(cx.listener({
@@ -764,7 +769,11 @@ pub fn render(app: &mut FmApp, window: &mut Window, cx: &mut Context<FmApp>) -> 
             f32::from(window.viewport_size().width) - columns.sidebar.unwrap_or(0.) - columns.pane.unwrap_or(0.)
         }
     };
-    app.files.grid_columns = grid_columns_for(width);
+    let is_classic = theme::is_classic();
+    app.files.grid_columns = if is_classic { classic::grid_columns_for(width) } else { grid_columns_for(width) };
+    if is_classic {
+        return classic::render(app, window, cx);
+    }
 
     let tab = app.tab();
     let body = match &tab.load {

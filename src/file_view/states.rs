@@ -201,7 +201,7 @@ fn back_button(cx: &mut Context<FmApp>) -> AnyElement {
 /// "Open as root": a second fm window running as root through polkit (`pkexec`; the shell's
 /// polkit agent asks for the password). pkexec clears the environment, so the Wayland socket
 /// and library path are passed explicitly.
-fn open_as_root(app: &mut FmApp, path: std::path::PathBuf, cx: &mut Context<FmApp>) {
+pub(super) fn open_as_root(app: &mut FmApp, path: std::path::PathBuf, cx: &mut Context<FmApp>) {
     use std::process::{Command, Stdio};
     let Ok(exe) = std::env::current_exe() else { return };
     let mut cmd = Command::new("pkexec");
@@ -236,7 +236,7 @@ fn open_as_root(app: &mut FmApp, path: std::path::PathBuf, cx: &mut Context<FmAp
 }
 
 /// Name of the removable volume a path lives on (`/run/media/<user>/<NAME>/…`, `/media/<NAME>/…`).
-fn device_name(path: &Path) -> Option<String> {
+pub(super) fn device_name(path: &Path) -> Option<String> {
     let (rest, skip) = if let Ok(rest) = path.strip_prefix("/run/media") {
         (rest, 1)
     } else if let Ok(rest) = path.strip_prefix("/media") {
