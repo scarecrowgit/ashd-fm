@@ -688,15 +688,12 @@ pub(super) fn render(app: &mut FmApp, window: &mut Window, cx: &mut Context<FmAp
                     overlays::open_context_menu(this, MenuTarget::Empty, ev.position, window, cx);
                 }),
             )
+            // No outline here: the chip at the pointer says what a release does.
             .map(|d| dnd::offers(d, here.clone(), cx))
         })
         .when(show_header, |d| d.child(list_header(app, cx)))
         .child(div().flex_1().min_h_0().child(body))
         .children(marquee::overlay(app, window, cx))
-        .children(
-            dnd::is_lit(app, &here, cx)
-                .then(|| dnd::classic_outline(theme(cx), Spot::Files, app.files.drop.generation, 0., 0.)),
-        )
         .when(show_selection_bar, |d| d.child(selection_bar(app, cx)))
         .into_any_element()
 }
