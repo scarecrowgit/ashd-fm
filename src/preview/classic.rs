@@ -219,7 +219,7 @@ fn folder_body(data: &PreviewData, items: &[Entry], git: Option<&FolderGit>, t: 
         col = col.child(label("empty folder", cx));
     }
     col = col.children(items.iter().take(FOLDER_ROWS).map(|item| {
-        entry_row(type_icon(item.file_type), t.fg, display_name(item), size_label(item).into(), 0., t)
+        entry_row(type_icon(item), t.fg, display_name(item), size_label(item).into(), 0., t)
     }));
     let total = data.folder_total.max(items.len());
     if total > FOLDER_ROWS {

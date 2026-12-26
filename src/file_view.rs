@@ -229,7 +229,7 @@ fn parent_label(entry: &Entry) -> String {
 fn entry_icon(entry: &Entry) -> Icon {
     match entry.is_symlink {
         true => Icon::Link,
-        false if theme::is_classic() => crate::classic::type_icon(entry.file_type),
+        false if theme::is_classic() => crate::classic::type_icon(entry),
         false => entry.file_type.icon(),
     }
 }

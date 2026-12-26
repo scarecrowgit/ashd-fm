@@ -87,7 +87,7 @@ fn result_row(app: &FmApp, row: usize, t: &Theme, cx: &mut Context<FmApp>) -> Op
         .cursor_pointer()
         .when(tab.cursor == row || tab.is_selected(&entry.path), |d| d.bg(t.surface_2))
         .hover(move |s| s.bg(hover_bg))
-        .child(icon(type_icon(entry.file_type), 13.).text_color(t.fg_muted))
+        .child(icon(type_icon(entry), 13.).text_color(t.fg_muted))
         .child(
             div()
                 .flex()

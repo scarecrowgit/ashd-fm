@@ -169,11 +169,24 @@ pub fn button(id: impl Into<ElementId>, text: impl Into<SharedString>, kind: But
 /// Tags in the order they had. They were called by their stored names.
 pub const TAG_NAMES: [&str; 5] = ["red", "yellow", "green", "blue", "accent"];
 
-/// Icon of a type of file.
-pub fn type_icon(file_type: FileType) -> Icon {
-    match file_type {
+/// Icon of a file by its name.
+pub fn name_icon(name: &str, is_dir: bool) -> Icon {
+    match FileType::from_name(name, is_dir) {
         FileType::Markdown => Icon::File,
+        // `justfile` and its like were files without a type.
+        FileType::Code if !name.contains('.') => Icon::File,
         other => other.icon(),
+    }
+}
+
+pub fn type_icon(entry: &Entry) -> Icon {
+    name_icon(&entry.name, entry.is_dir)
+}
+
+fn type_label(entry: &Entry) -> &'static str {
+    match entry.file_type {
+        FileType::Code if !entry.name.contains('.') => FileType::Text.label(),
+        other => other.label(),
     }
 }
 
@@ -238,7 +251,7 @@ pub fn meta_line(entry: &Entry) -> String {
         };
         format!("folder · {count} · {}", fs_model::format_mtime(entry.modified))
     } else {
-        format!("{} · {} · {}", entry.file_type.label(), format_size(entry.size), fs_model::format_perms(entry.mode))
+        format!("{} · {} · {}", type_label(entry), format_size(entry.size), fs_model::format_perms(entry.mode))
     }
 }
 

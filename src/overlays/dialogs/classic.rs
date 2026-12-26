@@ -12,7 +12,7 @@ use super::{
 };
 use crate::{
     app::FmApp,
-    classic::{ButtonKind, format_size, label, type_icon},
+    classic::{ButtonKind, format_size, label, name_icon},
     fs_model::{Entry, FileType, display_path, format_mtime, format_perms},
     icons::{Icon, icon},
     ops::{self, FileInfo, Resolution, TransferKind},
@@ -30,7 +30,7 @@ fn conflict_card(title: &str, info: &FileInfo, newer: bool, cx: &App) -> Div {
     let thumbnail = if info.dims.is_some() {
         img(info.path.clone()).size_full().object_fit(ObjectFit::Contain).into_any_element()
     } else {
-        icon(type_icon(FileType::from_name(&info.name, info.is_dir)), 26.).text_color(t.fg_muted).into_any_element()
+        icon(name_icon(&info.name, info.is_dir), 26.).text_color(t.fg_muted).into_any_element()
     };
     let row = |key: &'static str, value: String| {
         div()

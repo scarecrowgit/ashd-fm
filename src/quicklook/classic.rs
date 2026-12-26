@@ -396,7 +396,7 @@ fn folder_tile(entry: &Entry, t: &Theme) -> Div {
                 .items_center()
                 .justify_center()
                 .bg(t.bg)
-                .child(icon(type_icon(entry.file_type), 26.).text_color(t.fg_muted)),
+                .child(icon(type_icon(entry), 26.).text_color(t.fg_muted)),
         )
         .child(mono(t, 11., t.fg).line_height(px(16.)).truncate().child(display_name(entry)))
         .child(mono(t, 10., t.fg_muted).line_height(px(14.)).truncate().child(size_label(entry)))
@@ -728,7 +728,7 @@ fn other_body(data: &PreviewData, meta: &[(SharedString, SharedString)], ql: &Qu
         .items_center()
         .gap(px(14.))
         .max_w_full()
-        .child(icon(type_icon(data.entry.file_type), 48.).text_color(t.fg_muted))
+        .child(icon(type_icon(&data.entry), 48.).text_color(t.fg_muted))
         .child(
             mono(t, 13.5, t.fg)
                 .font_weight(FontWeight::MEDIUM)
