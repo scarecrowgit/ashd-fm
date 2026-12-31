@@ -207,7 +207,8 @@ read until the first save.
 
 `packaging/integrate.sh` (user-level, `--undo` reverts) makes the installed ashd-fm:
 the `inode/directory` handler; the owner of `org.freedesktop.FileManager1` (`ashd-fm --dbus-service`,
-src/dbus_service.rs — "Show in folder"); the file dialog of portal-aware apps
+src/dbus_service.rs — "Show in folder", its windows open through `ashd fm` when there is one, so in the
+shell's theme); the file dialog of portal-aware apps
 (xdg-desktop-portal-termfilechooser → `packaging/portal-wrapper.sh` → `ashd-fm --pick`,
 src/picker.rs; `--title TEXT` names the request in its bar); and the `Super+E` target in niri (chooser windows have app id `ashd-fm-picker`
 and float). Re-running it after the rename replaces the old `fm` entries and niri block.
